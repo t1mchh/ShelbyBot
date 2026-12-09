@@ -1,9 +1,12 @@
 """Bot bootstrap and extension registration."""
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path
 
 import discord
+from aiohttp import web
 from discord.ext import commands
 
 from cogs.apply import ApplyButton, ApplicationCloseButton
@@ -12,6 +15,7 @@ from cogs.sbor import SborButton
 from database import Database
 
 ROOT = Path(__file__).resolve().parent
+log = logging.getLogger("shelby.http")
 EXTENSIONS = (
     "cogs.sbor",
     "cogs.reports",
@@ -29,10 +33,39 @@ class ShelbyBot(commands.Bot):
             intents = discord.Intents.none()
             intents.guilds = intents.members = intents.voice_states = True
             intents.message_content = False
-        super().__init__(command_prefix="!", intents=intents)
+        # This bot only uses slash commands and component interactions; an
+        # empty prefix disables prefix parsing and discord.py's intent warning.
+        super().__init__(command_prefix=(), help_command=None, intents=intents)
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
+        self._web_runner: web.AppRunner | None = None
+
+    @staticmethod
+    async def _health(request: web.Request) -> web.Response:
+        return web.Response(text="OK", status=200)
+
+    async def _start_health_server(self) -> None:
+        try:
+            port = int(os.getenv("PORT", "10000"))
+        except ValueError as exc:
+            raise RuntimeError("PORT must be a valid TCP port number") from exc
+        if not 1 <= port <= 65535:
+            raise RuntimeError("PORT must be between 1 and 65535")
+
+        app = web.Application()
+        app.router.add_get("/", self._health)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=port)
+        try:
+            await site.start()
+        except Exception:
+            await runner.cleanup()
+            raise
+        self._web_runner = runner
+        log.info("Render health endpoint listening on 0.0.0.0:%s", port)
 
     async def setup_hook(self) -> None:
+        await self._start_health_server()
         await self.db.open(str(ROOT / "schema.sql"))
         for extension in EXTENSIONS:
             await self.load_extension(extension)
@@ -45,5 +78,12 @@ class ShelbyBot(commands.Bot):
             self.logger.exception("Slash command synchronization failed")
 
     async def close(self) -> None:
-        await self.db.close()
-        await super().close()
+        try:
+            if self._web_runner is not None:
+                await self._web_runner.cleanup()
+                self._web_runner = None
+        finally:
+            try:
+                await self.db.close()
+            finally:
+                await super().close()
