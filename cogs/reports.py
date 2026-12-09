@@ -37,19 +37,11 @@ class ReportModal(discord.ui.Modal, title="Отчёт Shelby Family"):
     def __init__(self):
         super().__init__(timeout=300)
         self.screenshot = discord.ui.FileUpload(custom_id="report_screenshot", required=REQUIRE_SCREENSHOT, max_values=1)
-        self.add_item(self.screenshot)
+        self.add_item(discord.ui.Label(text="Скриншот выполненной работы", component=self.screenshot))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not interaction.guild:
             await interaction.response.send_message("Форма доступна только на сервере.", ephemeral=True)
-            return
-        channel_id = await interaction.client.db.get_setting(interaction.guild.id, "reports_channel_id")  # type: ignore[attr-defined]
-        if not channel_id:
-            await interaction.response.send_message("Канал отчётов не настроен.", ephemeral=True)
-            return
-        channel = interaction.guild.get_channel(channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message("Канал отчётов не найден.", ephemeral=True)
             return
         uploads = self.screenshot.values
         if REQUIRE_SCREENSHOT and not uploads:
@@ -66,6 +58,11 @@ class ReportModal(discord.ui.Modal, title="Отчёт Shelby Family"):
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
+        channel_id = await interaction.client.db.get_setting(interaction.guild.id, "reports_channel_id")  # type: ignore[attr-defined]
+        channel = interaction.guild.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.followup.send("Канал отчётов не настроен или не найден.", ephemeral=True)
+            return
         report_id = await interaction.client.db.execute(  # type: ignore[attr-defined]
             "INSERT INTO reports(guild_id,author_id,nickname,work,details,created_at) VALUES(?,?,?,?,?,?)",
             (interaction.guild.id, interaction.user.id, str(self.nickname), str(self.work), proof, now_iso()),
@@ -211,6 +208,7 @@ class ReportsCog(commands.Cog):
         if not guild or not isinstance(panel_channel, discord.TextChannel):
             await interaction.response.send_message("Команду нужно вызвать в текстовом канале сервера.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         reports_id = await self.bot.db.get_setting(guild.id, "reports_channel_id")  # type: ignore[attr-defined]
         reports_channel = guild.get_channel(reports_id) if reports_id else None
 
@@ -220,7 +218,7 @@ class ReportsCog(commands.Cog):
         if not isinstance(reports_channel, discord.TextChannel):
             staff_id = await self.bot.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
             staff_role = guild.get_role(staff_id) if staff_id else None
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Канал отчётов не настроен или удалён. Выберите закрытый текстовый канал либо создайте новый автоматически.",
                 view=ChannelSetupView(
                     setting_key="reports_channel_id", channel_name="проверка-отчётов",
@@ -235,12 +233,12 @@ class ReportsCog(commands.Cog):
         try:
             result = await self._publish_report_panel(panel_channel)
         except discord.Forbidden:
-            await interaction.response.send_message("У бота нет прав отправить панель в этот канал.", ephemeral=True)
+            await interaction.followup.send("У бота нет прав отправить панель в этот канал.", ephemeral=True)
         except discord.HTTPException:
             log.exception("Could not publish report panel in channel %s", panel_channel.id)
-            await interaction.response.send_message("Не удалось опубликовать панель. Попробуйте позже.", ephemeral=True)
+            await interaction.followup.send("Не удалось опубликовать панель. Попробуйте позже.", ephemeral=True)
         else:
-            await interaction.response.send_message(result, ephemeral=True)
+            await interaction.followup.send(result, ephemeral=True)
 
     async def _publish_report_panel(self, channel: discord.TextChannel) -> str:
         embed = shelby_embed("Отчёты на премию", "Приложите скриншот выполненной работы и заполните форму.", color=COLOR_GOLD)

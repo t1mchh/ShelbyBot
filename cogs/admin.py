@@ -158,6 +158,9 @@ class AdminCog(commands.Cog):
         if (staff_role and staff_role.is_default()) or (starter_role and starter_role.is_default()):
             await interaction.response.send_message("Нельзя использовать роль @everyone как роль старшего состава или стартовую.", ephemeral=True)
             return
+        # Acknowledge before SQLite awaits; Discord expires unacknowledged
+        # interactions after three seconds.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         values = {
             "sbor_channel_id": sbor_channel, "reports_channel_id": reports_channel,
             "apply_channel_id": apply_channel,
@@ -168,10 +171,6 @@ class AdminCog(commands.Cog):
         for key, value in values.items():
             if value is not None:
                 await self.bot.db.set_setting(interaction.guild.id, key, value.id)  # type: ignore[attr-defined]
-        # Acknowledge before touching SQLite so Discord's 3-second interaction
-        # deadline cannot expire while settings are being saved/read.
-        if not interaction.response.is_done():
-            await interaction.response.defer(ephemeral=True, thinking=True)
         embed = await self._settings_embed(interaction.guild)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
