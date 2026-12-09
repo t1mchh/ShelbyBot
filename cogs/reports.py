@@ -9,7 +9,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import cfg
 from utils import COLOR_GOLD, COLOR_GRAPHITE, is_staff, now_iso, shelby_embed
 
 log = logging.getLogger("shelby.reports")
@@ -41,10 +40,11 @@ class ReportModal(discord.ui.Modal, title="Отчёт Shelby Family"):
         if not interaction.guild:
             await interaction.response.send_message("Форма доступна только на сервере.", ephemeral=True)
             return
-        if not cfg.reports_channel_id:
+        channel_id = await interaction.client.db.get_setting(interaction.guild.id, "reports_channel_id")  # type: ignore[attr-defined]
+        if not channel_id:
             await interaction.response.send_message("Канал отчётов не настроен.", ephemeral=True)
             return
-        channel = interaction.guild.get_channel(cfg.reports_channel_id)
+        channel = interaction.guild.get_channel(channel_id)
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("Канал отчётов не найден.", ephemeral=True)
             return
@@ -114,7 +114,8 @@ class ReportActionButton(discord.ui.DynamicItem[discord.ui.Button], template=REP
         return cls(int(match["id"]), match["action"], item=item)  # type: ignore[arg-type]
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, cfg.staff_role_id):
+        staff_id = await interaction.client.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Доступно только старшему составу и администраторам.", ephemeral=True)
             return
         status = "approved" if self.action == "approve" else "rejected"
@@ -161,7 +162,8 @@ class LegacyPaidButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGAC
         return cls(int(match["id"]), item=item)  # type: ignore[arg-type]
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, cfg.staff_role_id):
+        staff_id = await interaction.client.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Доступно только старшему составу и администраторам.", ephemeral=True)
             return
         if not await interaction.client.db.resolve_report(self.report_id, "paid", interaction.user.id):  # type: ignore[attr-defined]

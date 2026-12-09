@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import cfg
+from config import CHANNEL_SETTINGS, ROLE_SETTINGS, SETTING_LABELS
 from utils import COLOR_GOLD, is_staff, shelby_embed
 
 log = logging.getLogger("shelby.admin")
@@ -31,9 +31,54 @@ class AdminCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def _settings_embed(self, guild: discord.Guild) -> discord.Embed:
+        values = await self.bot.db.get_all_settings(guild.id)  # type: ignore[attr-defined]
+        embed = shelby_embed("Настройки Shelby Family", color=COLOR_GOLD)
+        for key, label in SETTING_LABELS.items():
+            value = values.get(key)
+            mention = f"<@&{value}>" if key in ROLE_SETTINGS and value else f"<#{value}>" if value else "Не настроено"
+            embed.add_field(name=label, value=mention, inline=True)
+        return embed
+
+    @app_commands.command(name="setup", description="Привязать каналы и роли Shelby к этому серверу")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_settings(
+        self, interaction: discord.Interaction,
+        sbor_channel: discord.TextChannel | None = None,
+        reports_channel: discord.TextChannel | None = None,
+        mod_log_channel: discord.TextChannel | None = None,
+        welcome_channel: discord.TextChannel | None = None,
+        voice_trigger: discord.VoiceChannel | None = None,
+        temp_voice_category: discord.CategoryChannel | None = None,
+        staff_role: discord.Role | None = None,
+        starter_role: discord.Role | None = None,
+    ) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна администраторам сервера.", ephemeral=True)
+            return
+        values = {
+            "sbor_channel_id": sbor_channel, "reports_channel_id": reports_channel,
+            "mod_log_channel_id": mod_log_channel, "welcome_channel_id": welcome_channel,
+            "voice_trigger_channel_id": voice_trigger, "temp_voice_category_id": temp_voice_category,
+            "staff_role_id": staff_role, "starter_role_id": starter_role,
+        }
+        for key, value in values.items():
+            if value is not None:
+                await self.bot.db.set_setting(interaction.guild.id, key, value.id)  # type: ignore[attr-defined]
+        await interaction.response.send_message(embed=await self._settings_embed(interaction.guild), ephemeral=True)
+
+    @app_commands.command(name="setup_view", description="Показать настройки Shelby этого сервера")
+    @app_commands.default_permissions(administrator=True)
+    async def setup_view(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна администраторам сервера.", ephemeral=True)
+            return
+        await interaction.response.send_message(embed=await self._settings_embed(interaction.guild), ephemeral=True)
+
     @app_commands.command(name="ranks_create", description="Создать ранговые роли Shelby Family")
     async def ranks_create(self, interaction: discord.Interaction) -> None:
-        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, cfg.staff_role_id):
+        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
         if not interaction.guild:
@@ -74,7 +119,8 @@ class AdminCog(commands.Cog):
     @app_commands.describe(member="Участник", rank="Новый ранг Shelby Family", reason="Причина кадрового изменения")
     @app_commands.choices(rank=RANK_CHOICES)
     async def rank(self, interaction: discord.Interaction, member: discord.Member, rank: app_commands.Choice[int], reason: str) -> None:
-        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, cfg.staff_role_id):
+        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
         guild = interaction.guild
@@ -97,8 +143,9 @@ class AdminCog(commands.Cog):
             return
         rank_names = {f"[{number}] {title}" for number, title, _ in RANKS}
         old_roles = [role for role in member.roles if role.name in rank_names]
-        if cfg.starter_role_id:
-            starter = guild.get_role(cfg.starter_role_id)
+        starter_id = await self.bot.db.get_setting(guild.id, "starter_role_id")  # type: ignore[attr-defined]
+        if starter_id:
+            starter = guild.get_role(starter_id)
             if starter and starter in member.roles:
                 old_roles.append(starter)
         if any(not role < guild.me.top_role for role in old_roles):
@@ -122,8 +169,9 @@ class AdminCog(commands.Cog):
         embed.add_field(name="Новый ранг", value=new_role.mention, inline=True)
         embed.add_field(name="Выдал", value=interaction.user.mention, inline=True)
         embed.add_field(name="Причина", value=reason[:1000], inline=False)
-        if cfg.mod_log_channel_id:
-            log_channel = guild.get_channel(cfg.mod_log_channel_id)
+        mod_log_id = await self.bot.db.get_setting(guild.id, "mod_log_channel_id")  # type: ignore[attr-defined]
+        if mod_log_id:
+            log_channel = guild.get_channel(mod_log_id)
             if isinstance(log_channel, discord.TextChannel):
                 try:
                     await log_channel.send(embed=embed)
@@ -131,32 +179,6 @@ class AdminCog(commands.Cog):
                     log.exception("Could not post rank audit log")
         await interaction.response.send_message(f"Участнику {member.mention} выдан ранг {new_role.mention}.", ephemeral=True)
 
-    @app_commands.command(name="clear", description="Удалить сообщения в текущем канале")
-    @app_commands.describe(amount="Количество сообщений от 1 до 100")
-    @app_commands.checks.has_permissions(manage_messages=True)
-    async def clear(self, interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]) -> None:
-        if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-            await interaction.response.send_message("Команда доступна только в текстовом канале.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
-        try:
-            deleted = await interaction.channel.purge(limit=amount)
-            await interaction.followup.send(f"Удалено сообщений: **{len(deleted)}**.", ephemeral=True)
-        except discord.Forbidden:
-            await interaction.followup.send("У бота нет права Manage Messages.", ephemeral=True)
-        except discord.HTTPException:
-            log.exception("Clear failed in channel %s", interaction.channel_id)
-            await interaction.followup.send("Discord не выполнил очистку. Попробуйте позже.", ephemeral=True)
-
-    @clear.error
-    async def clear_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
-        message = "Для команды требуется право Manage Messages." if isinstance(error, app_commands.MissingPermissions) else "Не удалось выполнить команду."
-        if not isinstance(error, app_commands.MissingPermissions):
-            log.error("Clear command failed: %s", error)
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

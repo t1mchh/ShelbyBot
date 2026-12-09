@@ -8,7 +8,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import cfg
 from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
 
 log = logging.getLogger("shelby.sbor")
@@ -98,13 +97,15 @@ class SborCog(commands.Cog):
         event: app_commands.Choice[str],
         event_time: str,
     ) -> None:
-        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, cfg.staff_role_id):
+        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
-        if not interaction.guild or not cfg.sbor_channel_id:
+        if not interaction.guild:
             await interaction.response.send_message("Канал сборов не настроен.", ephemeral=True)
             return
-        channel = interaction.guild.get_channel(cfg.sbor_channel_id)
+        channel_id = await self.bot.db.get_setting(interaction.guild.id, "sbor_channel_id")
+        channel = interaction.guild.get_channel(channel_id) if channel_id else None
         if not isinstance(channel, discord.TextChannel):
             await interaction.response.send_message("Канал сборов не найден.", ephemeral=True)
             return

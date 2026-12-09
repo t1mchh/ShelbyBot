@@ -8,7 +8,6 @@ import unicodedata
 import discord
 from discord.ext import commands
 
-from config import cfg
 from utils import shelby_embed
 
 log = logging.getLogger("shelby.automod")
@@ -135,12 +134,13 @@ class AutomodCog(commands.Cog):
             log.exception("Could not reset restricted nickname for member %s", after.id)
 
     async def _log(self, message: discord.Message, reason: str) -> None:
-        if not cfg.mod_log_channel_id:
-            log.warning("cfg.mod_log_channel_id is unset; automod event by %s", message.author.id)
+        channel_id = await self.bot.db.get_setting(message.guild.id, "mod_log_channel_id") if message.guild else None
+        if not channel_id:
+            log.warning("Moderation log is not configured; automod event by %s", message.author.id)
             return
-        channel = self.bot.get_channel(cfg.mod_log_channel_id)
+        channel = self.bot.get_channel(channel_id)
         if not isinstance(channel, discord.TextChannel):
-            log.warning("Moderation log channel %s is missing", cfg.mod_log_channel_id)
+            log.warning("Moderation log channel %s is missing", channel_id)
             return
         embed = shelby_embed("Автомодерация", color=discord.Colour.dark_red())
         embed.add_field(name="Участник", value=f"{message.author.mention} (`{message.author.id}`)", inline=False)

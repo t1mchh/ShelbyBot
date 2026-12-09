@@ -8,7 +8,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import cfg
 from utils import COLOR_GOLD, shelby_embed
 
 log = logging.getLogger("shelby.apply")
@@ -41,9 +40,6 @@ class ApplyButton(discord.ui.DynamicItem[discord.ui.Button], template=APPLY_TEMP
         parent = interaction.channel
         if not guild or not isinstance(parent, discord.TextChannel):
             await interaction.response.send_message("Панель должна находиться в текстовом канале сервера.", ephemeral=True)
-            return
-        if cfg.apply_channel_id and parent.id != cfg.apply_channel_id:
-            await interaction.response.send_message("Заявки здесь не принимаются.", ephemeral=True)
             return
         bot = interaction.client
         existing = await bot.db.fetchone(  # type: ignore[attr-defined]
@@ -81,7 +77,8 @@ class ApplyButton(discord.ui.DynamicItem[discord.ui.Button], template=APPLY_TEMP
                 reason=f"Семейная заявка от {interaction.user} ({interaction.user.id})",
             )
             await thread.add_user(interaction.user)
-            staff_role = guild.get_role(cfg.staff_role_id) if cfg.staff_role_id else None
+            staff_role_id = await bot.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
+            staff_role = guild.get_role(staff_role_id) if staff_role_id else None
             content = f"{staff_role.mention}\n" if staff_role else ""
             content += f"{interaction.user.mention}, укажите **игровой ник, статик и возраст**, затем зайдите в голосовой канал приёмной."
             await thread.send(

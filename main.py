@@ -4,18 +4,11 @@ from __future__ import annotations
 import logging
 import os
 
-import discord
-
 from bot import ShelbyBot
 
 
 def build_bot() -> ShelbyBot:
-    intents = discord.Intents.none()
-    intents.guilds = True
-    intents.members = True
-    intents.message_content = True
-    intents.voice_states = True
-    return ShelbyBot(intents=intents)
+    return ShelbyBot()
 
 
 def main() -> None:

@@ -71,6 +71,21 @@ class Database:
         async with self.connection.execute(query, params) as cursor:
             return list(await cursor.fetchall())
 
+    async def get_setting(self, guild_id: int, key: str) -> int | None:
+        row = await self.fetchone("SELECT value FROM guild_settings WHERE guild_id=? AND key=?", (guild_id, key))
+        return int(row["value"]) if row else None
+
+    async def set_setting(self, guild_id: int, key: str, value: int) -> None:
+        await self.execute(
+            "INSERT INTO guild_settings(guild_id,key,value) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id,key) DO UPDATE SET value=excluded.value",
+            (guild_id, key, value),
+        )
+
+    async def get_all_settings(self, guild_id: int) -> dict[str, int]:
+        rows = await self.fetchall("SELECT key,value FROM guild_settings WHERE guild_id=?", (guild_id,))
+        return {str(row["key"]): int(row["value"]) for row in rows}
+
     async def set_sbor_response(self, event_id: int, user_id: int, response: str) -> None:
         assert self.connection is not None
         await self.connection.execute("""INSERT INTO sbor_responses(event_id,user_id,response,updated_at)
