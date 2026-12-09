@@ -71,6 +71,16 @@ class Database:
         async with self.connection.execute(query, params) as cursor:
             return list(await cursor.fetchall())
 
+    async def clear_warnings(self, guild_id: int, user_id: int) -> int:
+        """Atomically clear one member's warnings and return the removed count."""
+        assert self.connection is not None
+        async with self.connection.execute(
+            "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id),
+        ) as cursor:
+            await self.connection.commit()
+            return cursor.rowcount
+
     async def get_setting(self, guild_id: int, key: str) -> int | None:
         row = await self.fetchone("SELECT value FROM guild_settings WHERE guild_id=? AND key=?", (guild_id, key))
         return int(row["value"]) if row else None

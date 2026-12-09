@@ -1,7 +1,9 @@
-"""Family warning records for senior staff."""
+"""Family warning records, role tiers, and three-strike kick review."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 
 import discord
 from discord import app_commands
@@ -10,28 +12,185 @@ from discord.ext import commands
 from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
 
 log = logging.getLogger("shelby.moderation")
+WARN_ROLE_TIERS: tuple[tuple[int, str, int, bool], ...] = (
+    (1, "⚠️ Выговор [1/3]", 0xFFCC00, False),
+    (2, "🚨 Выговор [2/3]", 0xFF4500, False),
+    (3, "💀 На кик [3/3]", 0x990000, True),
+)
+KICK_BUTTON_TEMPLATE = r"shelby:warn:kick:(?P<guild_id>\d+):(?P<member_id>\d+)"
+
+
+class KickWarningButton(discord.ui.DynamicItem[discord.ui.Button], template=KICK_BUTTON_TEMPLATE):
+    """Persistent staff-only kick action on a 3/3 warning log."""
+
+    def __init__(
+        self,
+        guild_id: int,
+        member_id: int,
+        *,
+        item: discord.ui.Button | None = None,
+    ):
+        super().__init__(item or discord.ui.Button(
+            label="Кикнуть с сервера",
+            emoji="👢",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"shelby:warn:kick:{guild_id}:{member_id}",
+        ))
+        self.guild_id = guild_id
+        self.member_id = member_id
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Item,
+        match: re.Match[str], /,
+    ) -> KickWarningButton:
+        return cls(int(match["guild_id"]), int(match["member_id"]), item=item)  # type: ignore[arg-type]
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        if not guild or guild.id != self.guild_id:
+            await interaction.followup.send("Эта кнопка относится к другому серверу.", ephemeral=True)
+            return
+
+        staff_role_id = await interaction.client.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
+        if (
+            not isinstance(interaction.user, discord.Member)
+            or not staff_role_id
+            or not any(role.id == staff_role_id for role in interaction.user.roles)
+        ):
+            await interaction.followup.send("Кикнуть по этой кнопке может только старший состав.", ephemeral=True)
+            return
+
+        count_row = await interaction.client.db.fetchone(  # type: ignore[attr-defined]
+            "SELECT COUNT(*) AS count FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild.id, self.member_id),
+        )
+        count = int(count_row["count"]) if count_row else 0
+        if count < 3:
+            if interaction.message:
+                try:
+                    await interaction.message.edit(view=None)
+                except discord.HTTPException:
+                    log.exception("Could not remove stale kick button for member %s", self.member_id)
+            await interaction.followup.send("У участника уже меньше трёх активных выговоров; кнопка отключена.", ephemeral=True)
+            return
+
+        member = guild.get_member(self.member_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(self.member_id)
+            except discord.NotFound:
+                await interaction.followup.send("Участник уже покинул сервер.", ephemeral=True)
+                return
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not fetch member %s for three-strike kick", self.member_id)
+                await interaction.followup.send("Не удалось получить участника. Проверьте права бота.", ephemeral=True)
+                return
+
+        try:
+            await member.kick(reason="3/3 семейных выговоров")
+        except discord.Forbidden:
+            log.warning("Bot cannot kick member %s from guild %s", member.id, guild.id)
+            await interaction.followup.send("У бота нет права кикнуть участника или его роль стоит ниже.", ephemeral=True)
+            return
+        except discord.HTTPException:
+            log.exception("Discord failed to kick member %s from guild %s", member.id, guild.id)
+            await interaction.followup.send("Discord не выполнил кик. Попробуйте позже.", ephemeral=True)
+            return
+
+        if interaction.message:
+            try:
+                await interaction.message.edit(view=None)
+            except discord.HTTPException:
+                log.exception("Could not remove used kick button for member %s", member.id)
+        await interaction.followup.send(f"{member.mention} исключён с сервера за 3/3 семейных выговоров.", ephemeral=True)
+
+
+class KickWarningView(discord.ui.View):
+    def __init__(self, guild_id: int, member_id: int):
+        super().__init__(timeout=None)
+        self.add_item(KickWarningButton(guild_id, member_id))
 
 
 class ModerationCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._warn_role_lock = asyncio.Lock()
 
     async def _staff_check(self, interaction: discord.Interaction) -> bool:
         guild = interaction.guild
         staff_id = await self.bot.db.get_setting(guild.id, "staff_role_id") if guild else None  # type: ignore[attr-defined]
         if guild and isinstance(interaction.user, discord.Member) and is_staff(interaction.user, staff_id or 0):
             return True
-        await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
+        await interaction.followup.send("Команда доступна старшему составу и администраторам.", ephemeral=True)
         return False
 
-    async def _write_log(self, guild: discord.Guild, embed: discord.Embed) -> None:
+    async def _sync_warn_roles(self, guild: discord.Guild, member: discord.Member) -> tuple[int, bool]:
+        """Reconcile a member's warning role against the durable warning count."""
+        async with self._warn_role_lock:
+            return await self._sync_warn_roles_locked(guild, member)
+
+    async def _sync_warn_roles_locked(self, guild: discord.Guild, member: discord.Member) -> tuple[int, bool]:
+        row = await self.bot.db.fetchone(  # type: ignore[attr-defined]
+            "SELECT COUNT(*) AS count FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild.id, member.id),
+        )
+        count = int(row["count"]) if row else 0
+        active_tier = min(count, 3)
+        roles_by_name = {role.name: role for role in guild.roles}
+        target_role: discord.Role | None = None
+
+        if active_tier:
+            tier = WARN_ROLE_TIERS[active_tier - 1]
+            target_role = roles_by_name.get(tier[1])
+            if target_role is None:
+                try:
+                    target_role = await guild.create_role(
+                        name=tier[1],
+                        colour=discord.Colour(tier[2]),
+                        hoist=tier[3],
+                        reason=f"Автоматическая роль за {count} активных семейных выговоров",
+                    )
+                except discord.Forbidden:
+                    log.warning("Missing Manage Roles permission to create warning role %s", tier[1])
+                    return count, False
+                except discord.HTTPException:
+                    log.exception("Could not create warning role %s in guild %s", tier[1], guild.id)
+                    return count, False
+
+        warning_role_names = {item[1] for item in WARN_ROLE_TIERS}
+        stale_roles = [
+            role for role in member.roles
+            if role.name in warning_role_names and (target_role is None or role.id != target_role.id)
+        ]
+        try:
+            if stale_roles:
+                await member.remove_roles(*stale_roles, reason="Синхронизация семейных выговоров")
+            if target_role and target_role not in member.roles:
+                await member.add_roles(target_role, reason=f"Активных семейных выговоров: {count}")
+        except discord.Forbidden:
+            log.warning("Missing permission or role hierarchy to sync warning roles for member %s", member.id)
+            return count, False
+        except discord.HTTPException:
+            log.exception("Could not sync warning roles for member %s", member.id)
+            return count, False
+        return count, True
+
+    async def _write_log(
+        self,
+        guild: discord.Guild,
+        embed: discord.Embed,
+        *,
+        view: discord.ui.View | None = None,
+    ) -> None:
         channel_id = await self.bot.db.get_setting(guild.id, "mod_log_channel_id")  # type: ignore[attr-defined]
         channel = guild.get_channel(channel_id) if channel_id else None
         if not isinstance(channel, discord.TextChannel):
             log.warning("Moderation log is not configured in guild %s", guild.id)
             return
         try:
-            await channel.send(embed=embed)
+            await channel.send(embed=embed, view=view)
         except discord.Forbidden:
             log.warning("Missing permission to write in mod log channel %s", channel.id)
         except discord.HTTPException:
@@ -40,38 +199,51 @@ class ModerationCog(commands.Cog):
     @app_commands.command(name="warn", description="Выдать семейный выговор участнику")
     @app_commands.rename(member="участник", reason="причина")
     async def warn(self, interaction: discord.Interaction, member: discord.Member, reason: str) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self._staff_check(interaction):
             return
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
-            return
-        warning_id = await self.bot.db.execute(
+        warning_id = await self.bot.db.execute(  # type: ignore[attr-defined]
             "INSERT INTO warnings(guild_id,user_id,moderator_id,reason,created_at) VALUES(?,?,?,?,?)",
             (guild.id, member.id, interaction.user.id, reason[:1000], now_iso()),
-        )  # type: ignore[attr-defined]
+        )
+        count, role_synced = await self._sync_warn_roles(guild, member)
         embed = shelby_embed("Семейный выговор", color=COLOR_GOLD)
         embed.add_field(name="Участник", value=f"{member.mention} (`{member.id}`)", inline=False)
         embed.add_field(name="Выдал", value=interaction.user.mention, inline=True)
         embed.add_field(name="Номер", value=str(warning_id), inline=True)
+        embed.add_field(name="Активно", value=f"{count} / 3" if count < 3 else f"{count} (ступень 3/3)", inline=True)
         embed.add_field(name="Причина", value=reason[:1000], inline=False)
-        await self._write_log(guild, embed)
-        await interaction.response.send_message(f"Участнику {member.mention} выдан выговор №{warning_id}.", ephemeral=True)
+        view = KickWarningView(guild.id, member.id) if count >= 3 else None
+        await self._write_log(guild, embed, view=view)
+        result = f"Участнику {member.mention} выдан выговор №{warning_id}. Активно: **{count}**."
+        if not role_synced:
+            result += " Роль не удалось синхронизировать — проверьте право Manage Roles и иерархию ролей бота."
+        await interaction.followup.send(result, ephemeral=True)
 
     @app_commands.command(name="warns", description="Показать семейные выговоры участника")
     @app_commands.rename(member="участник")
     async def warns(self, interaction: discord.Interaction, member: discord.Member) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self._staff_check(interaction):
             return
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
-            return
-        rows = await self.bot.db.fetchall(
+        rows = await self.bot.db.fetchall(  # type: ignore[attr-defined]
             "SELECT id,moderator_id,reason,created_at FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 10",
             (guild.id, member.id),
-        )  # type: ignore[attr-defined]
+        )
+        count = await self.bot.db.fetchone(  # type: ignore[attr-defined]
+            "SELECT COUNT(*) AS count FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild.id, member.id),
+        )
         embed = shelby_embed(f"Выговоры • {member.display_name}", color=COLOR_GOLD)
+        embed.add_field(name="Активно", value=str(count["count"] if count else 0), inline=False)
         if rows:
             for row in rows:
                 embed.add_field(
@@ -81,32 +253,74 @@ class ModerationCog(commands.Cog):
                 )
         else:
             embed.description = "У участника нет семейных выговоров."
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="unwarn", description="Снять семейный выговор по номеру")
     @app_commands.rename(warning_id="номер")
     async def unwarn(self, interaction: discord.Interaction, warning_id: app_commands.Range[int, 1, 2_147_483_647]) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self._staff_check(interaction):
             return
         guild = interaction.guild
-        if not guild:
-            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
-            return
-        row = await self.bot.db.fetchone(
+        row = await self.bot.db.fetchone(  # type: ignore[attr-defined]
             "SELECT user_id,moderator_id,reason,created_at FROM warnings WHERE guild_id=? AND id=?",
             (guild.id, warning_id),
-        )  # type: ignore[attr-defined]
+        )
         if not row:
-            await interaction.response.send_message("Выговор с таким номером не найден.", ephemeral=True)
+            await interaction.followup.send("Выговор с таким номером не найден.", ephemeral=True)
             return
         await self.bot.db.execute("DELETE FROM warnings WHERE guild_id=? AND id=?", (guild.id, warning_id))  # type: ignore[attr-defined]
+        member = guild.get_member(row["user_id"])
+        count = 0
+        role_synced = True
+        if member is None:
+            try:
+                member = await guild.fetch_member(row["user_id"])
+            except discord.NotFound:
+                member = None
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not fetch member %s to synchronize warning roles", row["user_id"])
+                role_synced = False
+        if member is not None:
+            count, role_synced = await self._sync_warn_roles(guild, member)
         embed = shelby_embed("Семейный выговор снят", color=COLOR_GOLD)
         embed.add_field(name="Участник", value=f"<@{row['user_id']}> (`{row['user_id']}`)", inline=False)
         embed.add_field(name="Снял", value=interaction.user.mention, inline=True)
         embed.add_field(name="Номер", value=str(warning_id), inline=True)
+        embed.add_field(name="Осталось", value=str(count), inline=True)
         embed.add_field(name="Причина выговора", value=discord.utils.escape_markdown(row["reason"][:900]), inline=False)
         await self._write_log(guild, embed)
-        await interaction.response.send_message(f"Выговор №{warning_id} снят.", ephemeral=True)
+        result = f"Выговор №{warning_id} снят. Активно осталось: **{count}**."
+        if member is not None and not role_synced:
+            result += " Роли не удалось синхронизировать — проверьте права и иерархию ролей."
+        await interaction.followup.send(result, ephemeral=True)
+
+    @app_commands.command(name="clear_warns", description="Полностью очистить выговоры участника")
+    @app_commands.rename(member="участник")
+    async def clear_warns(self, interaction: discord.Interaction, member: discord.Member) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await self._staff_check(interaction):
+            return
+        guild = interaction.guild
+        removed = await self.bot.db.clear_warnings(guild.id, member.id)  # type: ignore[attr-defined]
+        count, role_synced = await self._sync_warn_roles(guild, member)
+        embed = shelby_embed("Выговоры участника очищены", color=COLOR_GOLD)
+        embed.add_field(name="Участник", value=f"{member.mention} (`{member.id}`)", inline=False)
+        embed.add_field(name="Очистил", value=interaction.user.mention, inline=True)
+        embed.add_field(name="Снято выговоров", value=str(removed), inline=True)
+        await self._write_log(guild, embed)
+        result = f"Выговоры {member.mention} очищены. Снято записей: **{removed}**."
+        if count != 0:
+            result += f" В базе осталось активных выговоров: **{count}**."
+        if not role_synced:
+            result += " Не удалось обновить роли — проверьте права и иерархию ролей бота."
+        await interaction.followup.send(result, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:
