@@ -168,7 +168,12 @@ class AdminCog(commands.Cog):
         for key, value in values.items():
             if value is not None:
                 await self.bot.db.set_setting(interaction.guild.id, key, value.id)  # type: ignore[attr-defined]
-        await interaction.response.send_message(embed=await self._settings_embed(interaction.guild), ephemeral=True)
+        # Acknowledge before touching SQLite so Discord's 3-second interaction
+        # deadline cannot expire while settings are being saved/read.
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        embed = await self._settings_embed(interaction.guild)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="setup_view", description="Показать настройки Shelby этого сервера")
     @app_commands.default_permissions(administrator=True)
@@ -176,7 +181,12 @@ class AdminCog(commands.Cog):
         if not interaction.guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("Команда доступна администраторам сервера.", ephemeral=True)
             return
-        await interaction.response.send_message(embed=await self._settings_embed(interaction.guild), ephemeral=True)
+        # Defer immediately, then send through followup. The is_done guard also
+        # handles an interaction acknowledged by another handler before this one.
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        embed = await self._settings_embed(interaction.guild)
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="ranks_create", description="Создать ранговые роли Shelby Family")
     async def ranks_create(self, interaction: discord.Interaction) -> None:
