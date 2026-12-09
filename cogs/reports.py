@@ -9,7 +9,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import COLOR_GOLD, COLOR_GRAPHITE, is_staff, now_iso, shelby_embed
+from utils import (
+    COLOR_GOLD, COLOR_GRAPHITE, ChannelSetupView, is_staff, now_iso,
+    shelby_embed, visible_channel_overwrites,
+)
 
 log = logging.getLogger("shelby.reports")
 REQUIRE_SCREENSHOT = True
@@ -203,8 +206,50 @@ class ReportsCog(commands.Cog):
         if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("Команда доступна администраторам.", ephemeral=True)
             return
+        guild = interaction.guild
+        panel_channel = interaction.channel
+        if not guild or not isinstance(panel_channel, discord.TextChannel):
+            await interaction.response.send_message("Команду нужно вызвать в текстовом канале сервера.", ephemeral=True)
+            return
+        reports_id = await self.bot.db.get_setting(guild.id, "reports_channel_id")  # type: ignore[attr-defined]
+        reports_channel = guild.get_channel(reports_id) if reports_id else None
+
+        async def publish_panel(_component: discord.Interaction, _reports_channel: discord.TextChannel) -> str:
+            return await self._publish_report_panel(panel_channel)
+
+        if not isinstance(reports_channel, discord.TextChannel):
+            staff_id = await self.bot.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
+            staff_role = guild.get_role(staff_id) if staff_id else None
+            await interaction.response.send_message(
+                "Канал отчётов не настроен или удалён. Выберите закрытый текстовый канал либо создайте новый автоматически.",
+                view=ChannelSetupView(
+                    setting_key="reports_channel_id", channel_name="проверка-отчётов",
+                    guild_id=guild.id, actor_id=interaction.user.id,
+                    overwrites=visible_channel_overwrites(
+                        guild, bot_member=guild.me, staff_role=staff_role, staff_only=True,
+                    ),
+                    on_complete=publish_panel,
+                ), ephemeral=True,
+            )
+            return
+        try:
+            result = await self._publish_report_panel(panel_channel)
+        except discord.Forbidden:
+            await interaction.response.send_message("У бота нет прав отправить панель в этот канал.", ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not publish report panel in channel %s", panel_channel.id)
+            await interaction.response.send_message("Не удалось опубликовать панель. Попробуйте позже.", ephemeral=True)
+        else:
+            await interaction.response.send_message(result, ephemeral=True)
+
+    async def _publish_report_panel(self, channel: discord.TextChannel) -> str:
         embed = shelby_embed("Отчёты на премию", "Приложите скриншот выполненной работы и заполните форму.", color=COLOR_GOLD)
-        await interaction.response.send_message(embed=embed, view=ReportPanelView())
+        try:
+            message = await channel.send(embed=embed, view=ReportPanelView())
+        except discord.Forbidden:
+            log.warning("Missing permissions to publish reports panel in channel %s", channel.id)
+            raise
+        return f"Панель отчётов опубликована: {message.jump_url}"
 
 
 async def setup(bot: commands.Bot) -> None:

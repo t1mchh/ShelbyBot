@@ -1,4 +1,4 @@
-"""Family rank administration and message cleanup commands."""
+"""Family rank and server configuration commands."""
 from __future__ import annotations
 
 import logging
@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import CHANNEL_SETTINGS, ROLE_SETTINGS, SETTING_LABELS
+from config import ROLE_SETTINGS, SETTING_LABELS
 from utils import COLOR_GOLD, is_staff, shelby_embed
 
 log = logging.getLogger("shelby.admin")
@@ -25,6 +25,104 @@ RANKS: tuple[tuple[int, str, int], ...] = (
 )
 RANK_CHOICES = [app_commands.Choice(name=f"{number} — {title}", value=number) for number, title, _ in RANKS]
 HOIST_RANKS = {10, 9, 8, 6, 5}
+
+
+async def create_rank_roles(guild: discord.Guild, actor: discord.Member) -> tuple[int, int]:
+    created = 0
+    existing = 0
+    for number, title, color in reversed(RANKS):
+        name = f"[{number}] {title}"
+        if discord.utils.get(guild.roles, name=name):
+            existing += 1
+            continue
+        await guild.create_role(
+            name=name,
+            colour=discord.Colour(color),
+            hoist=number in HOIST_RANKS,
+            reason=f"Создание рангов Shelby: {actor} ({actor.id})",
+        )
+        created += 1
+    return created, existing
+
+
+class StaffRoleSetupView(discord.ui.View):
+    def __init__(self, bot: commands.Bot, guild_id: int, actor_id: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.actor_id = actor_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.actor_id or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Настроить роль старшего состава может только вызвавший команду администратор.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Создать «Хай-стафф»", emoji="🛡️", style=discord.ButtonStyle.primary, custom_id="shelby:setup:staff-role:create")
+    async def create_staff_role(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("Сервер не совпадает с исходной настройкой.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            role = discord.utils.get(interaction.guild.roles, name="🛡️ Хай-стафф")
+            if role is None:
+                role = await interaction.guild.create_role(
+                    name="🛡️ Хай-стафф", colour=discord.Colour(0x9933FF), hoist=True,
+                    reason=f"Создание роли старшего состава по запросу {interaction.user.id}",
+                )
+            await self.bot.db.set_setting(self.guild_id, "staff_role_id", role.id)  # type: ignore[attr-defined]
+        except discord.Forbidden:
+            await interaction.edit_original_response(content="Боту не хватает права Manage Roles или его роль стоит слишком низко.", view=None)
+        except discord.HTTPException:
+            log.exception("Could not create staff role in guild %s", self.guild_id)
+            await interaction.edit_original_response(content="Discord не создал роль старшего состава.", view=None)
+        else:
+            await interaction.edit_original_response(content=f"Роль старшего состава настроена: {role.mention}. Повторите `/rank`.", view=None)
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Выберите роль старшего состава", custom_id="shelby:setup:staff-role:select")
+    async def choose_staff_role(self, interaction: discord.Interaction, select: discord.ui.RoleSelect) -> None:
+        if not interaction.guild or interaction.guild.id != self.guild_id or not select.values:
+            await interaction.response.send_message("Не удалось определить роль или сервер.", ephemeral=True)
+            return
+        role = select.values[0]
+        if role.is_default():
+            await interaction.response.send_message("Нельзя назначить @everyone ролью старшего состава.", ephemeral=True)
+            return
+        await self.bot.db.set_setting(self.guild_id, "staff_role_id", role.id)  # type: ignore[attr-defined]
+        await interaction.response.edit_message(content=f"Роль старшего состава настроена: {role.mention}. Повторите `/rank`.", view=None)
+
+
+class CreateRanksView(discord.ui.View):
+    def __init__(self, actor_id: int):
+        super().__init__(timeout=180)
+        self.actor_id = actor_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.actor_id:
+            await interaction.response.send_message("Панель создана для другого сотрудника.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Создать 10 рангов автоматически", style=discord.ButtonStyle.primary, custom_id="shelby:rank:create-all")
+    async def create_all(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        staff_id = await interaction.client.db.get_setting(interaction.guild.id, "staff_role_id")  # type: ignore[attr-defined]
+        if not is_staff(interaction.user, staff_id or 0):
+            await interaction.response.send_message("Действие доступно старшему составу и администраторам.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            created, existing = await create_rank_roles(interaction.guild, interaction.user)
+        except discord.Forbidden:
+            await interaction.edit_original_response(content="Боту не хватает права Manage Roles или его роль стоит слишком низко.", view=None)
+        except discord.HTTPException:
+            log.exception("Could not create family rank roles")
+            await interaction.edit_original_response(content="Discord не выполнил создание ролей.", view=None)
+        else:
+            await interaction.edit_original_response(content=f"Ранги готовы. Создано: **{created}**, уже было: **{existing}**. Повторите `/rank`.", view=None)
 
 
 class AdminCog(commands.Cog):
@@ -46,6 +144,7 @@ class AdminCog(commands.Cog):
         self, interaction: discord.Interaction,
         sbor_channel: discord.TextChannel | None = None,
         reports_channel: discord.TextChannel | None = None,
+        apply_channel: discord.TextChannel | None = None,
         mod_log_channel: discord.TextChannel | None = None,
         welcome_channel: discord.TextChannel | None = None,
         voice_trigger: discord.VoiceChannel | None = None,
@@ -56,8 +155,12 @@ class AdminCog(commands.Cog):
         if not interaction.guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             await interaction.response.send_message("Команда доступна администраторам сервера.", ephemeral=True)
             return
+        if (staff_role and staff_role.is_default()) or (starter_role and starter_role.is_default()):
+            await interaction.response.send_message("Нельзя использовать роль @everyone как роль старшего состава или стартовую.", ephemeral=True)
+            return
         values = {
             "sbor_channel_id": sbor_channel, "reports_channel_id": reports_channel,
+            "apply_channel_id": apply_channel,
             "mod_log_channel_id": mod_log_channel, "welcome_channel_id": welcome_channel,
             "voice_trigger_channel_id": voice_trigger, "temp_voice_category_id": temp_voice_category,
             "staff_role_id": staff_role, "starter_role_id": starter_role,
@@ -77,31 +180,17 @@ class AdminCog(commands.Cog):
 
     @app_commands.command(name="ranks_create", description="Создать ранговые роли Shelby Family")
     async def ranks_create(self, interaction: discord.Interaction) -> None:
-        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        guild = interaction.guild
+        if not guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        staff_id = await self.bot.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
         if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
-        if not interaction.guild:
-            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        created: list[str] = []
-        existing: list[str] = []
         try:
-            # Create from low to high so Discord's default top insertion preserves hierarchy.
-            for number, title, color in reversed(RANKS):
-                name = f"[{number}] {title}"
-                role = discord.utils.get(interaction.guild.roles, name=name)
-                if role:
-                    existing.append(name)
-                    continue
-                await interaction.guild.create_role(
-                    name=name,
-                    colour=discord.Colour(color),
-                    hoist=number in HOIST_RANKS,
-                    reason=f"Создание рангов Shelby: {interaction.user} ({interaction.user.id})",
-                )
-                created.append(name)
+            created, existing = await create_rank_roles(guild, interaction.user)
         except discord.Forbidden:
             await interaction.followup.send("Не хватает права Manage Roles или роли бота стоят слишком низко.", ephemeral=True)
             return
@@ -110,7 +199,7 @@ class AdminCog(commands.Cog):
             await interaction.followup.send("Discord не выполнил создание ролей. Проверьте логи и права.", ephemeral=True)
             return
         await interaction.followup.send(
-            f"Создано: **{len(created)}**\nУже существовали: **{len(existing)}**",
+            f"Создано: **{created}**\nУже существовали: **{existing}**",
             ephemeral=True,
         )
 
@@ -119,21 +208,40 @@ class AdminCog(commands.Cog):
     @app_commands.describe(member="Участник", rank="Новый ранг Shelby Family", reason="Причина кадрового изменения")
     @app_commands.choices(rank=RANK_CHOICES)
     async def rank(self, interaction: discord.Interaction, member: discord.Member, rank: app_commands.Choice[int], reason: str) -> None:
-        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
+        guild = interaction.guild
+        if not guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        staff_id = await self.bot.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
+        if not staff_id and isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "Роль старшего состава ещё не настроена. Выберите существующую роль или создайте «Хай-стафф».",
+                view=StaffRoleSetupView(self.bot, guild.id, interaction.user.id), ephemeral=True,
+            )
+            return
         if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
             await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
-        guild = interaction.guild
-        if not guild or not guild.me:
+        if not guild.me:
             await interaction.response.send_message("Не удалось определить сервер и роль бота.", ephemeral=True)
             return
         selected = next((entry for entry in RANKS if entry[0] == rank.value), None)
         if selected is None:
             await interaction.response.send_message("Неизвестный ранг.", ephemeral=True)
             return
+        missing_roles = [
+            f"[{number}] {title}" for number, title, _ in RANKS
+            if not discord.utils.get(guild.roles, name=f"[{number}] {title}")
+        ]
+        if missing_roles:
+            await interaction.response.send_message(
+                f"Не найдены ранговые роли ({len(missing_roles)}). Создать полный комплект?",
+                view=CreateRanksView(interaction.user.id), ephemeral=True,
+            )
+            return
         new_role = discord.utils.get(guild.roles, name=f"[{selected[0]}] {selected[1]}")
         if not new_role:
-            await interaction.response.send_message("Ранговая роль не найдена. Сначала выполните `/ranks_create`.", ephemeral=True)
+            await interaction.response.send_message("Выбранная ранговая роль не найдена.", ephemeral=True)
             return
         if not new_role < interaction.user.top_role:
             await interaction.response.send_message("Вы можете выдавать только роли ниже своей высшей роли.", ephemeral=True)

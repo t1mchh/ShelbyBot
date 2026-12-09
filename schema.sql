@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS reports (
     reviewed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
+CREATE TABLE IF NOT EXISTS warnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_warnings_member ON warnings(guild_id,user_id,id DESC);
 CREATE TABLE IF NOT EXISTS temporary_voice_channels (
     channel_id INTEGER PRIMARY KEY,
     guild_id INTEGER NOT NULL,

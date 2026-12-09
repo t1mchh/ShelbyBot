@@ -6,7 +6,7 @@ from pathlib import Path
 import discord
 from discord.ext import commands
 
-from cogs.apply import ApplyButton
+from cogs.apply import ApplyButton, ApplicationCloseButton
 from cogs.reports import LegacyPaidButton, ReportActionButton, ReportPanelView
 from cogs.sbor import SborButton
 from database import Database
@@ -16,7 +16,6 @@ EXTENSIONS = (
     "cogs.sbor",
     "cogs.reports",
     "cogs.admin",
-    "cogs.automod",
     "cogs.apply",
     "cogs.members",
     "cogs.voice",
@@ -28,7 +27,8 @@ class ShelbyBot(commands.Bot):
     def __init__(self, *, intents: discord.Intents | None = None):
         if intents is None:
             intents = discord.Intents.none()
-            intents.guilds = intents.members = intents.message_content = intents.voice_states = True
+            intents.guilds = intents.members = intents.voice_states = True
+            intents.message_content = False
         super().__init__(command_prefix="!", intents=intents)
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
 
@@ -37,7 +37,7 @@ class ShelbyBot(commands.Bot):
         for extension in EXTENSIONS:
             await self.load_extension(extension)
         await self.db.execute("UPDATE applications SET status='failed' WHERE status='creating'")
-        self.add_dynamic_items(SborButton, ReportActionButton, LegacyPaidButton, ApplyButton)
+        self.add_dynamic_items(SborButton, ReportActionButton, LegacyPaidButton, ApplyButton, ApplicationCloseButton)
         self.add_view(ReportPanelView())
         try:
             await self.tree.sync()

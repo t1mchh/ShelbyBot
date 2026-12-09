@@ -8,7 +8,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
+from utils import (
+    COLOR_GOLD, ChannelSetupView, is_staff, now_iso, shelby_embed,
+    visible_channel_overwrites,
+)
 
 log = logging.getLogger("shelby.sbor")
 EVENTS = (
@@ -86,6 +89,32 @@ class SborCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def _publish_sbor(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        role: discord.Role,
+        event_name: str,
+        event_time: str,
+    ) -> str:
+        assert interaction.guild is not None and isinstance(interaction.user, discord.Member)
+        event_id = await self.bot.db.execute(
+            "INSERT INTO sbor_events(guild_id,channel_id,role_id,event,event_time,created_by,created_at) VALUES(?,?,?,?,?,?,?)",
+            (interaction.guild.id, channel.id, role.id, event_name, event_time[:200], interaction.user.id, now_iso()),
+        )
+        try:
+            message = await channel.send(
+                content=role.mention,
+                embed=await render_sbor(self.bot, event_id),
+                view=SborView(event_id),
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+            await self.bot.db.execute("UPDATE sbor_events SET message_id=? WHERE id=?", (message.id, event_id))
+        except (discord.Forbidden, discord.HTTPException):
+            await self.bot.db.execute("UPDATE sbor_events SET active=0 WHERE id=?", (event_id,))
+            raise
+        return message.jump_url
+
     @app_commands.command(name="sbor", description="Опубликовать объявление о семейном сборе")
     @app_commands.rename(role="роль", event="событие", event_time="время")
     @app_commands.describe(role="Роль, которую нужно оповестить", event="Семейное событие", event_time="Время проведения")
@@ -107,32 +136,33 @@ class SborCog(commands.Cog):
         channel_id = await self.bot.db.get_setting(interaction.guild.id, "sbor_channel_id")
         channel = interaction.guild.get_channel(channel_id) if channel_id else None
         if not isinstance(channel, discord.TextChannel):
-            await interaction.response.send_message("Канал сборов не найден.", ephemeral=True)
-            return
-        event_id = await self.bot.db.execute(
-            "INSERT INTO sbor_events(guild_id,channel_id,role_id,event,event_time,created_by,created_at) VALUES(?,?,?,?,?,?,?)",
-            (interaction.guild.id, channel.id, role.id, event.value, str(event_time)[:200], interaction.user.id, now_iso()),
-        )
-        view = SborView(event_id)
-        try:
-            message = await channel.send(
-                content=role.mention,
-                embed=await render_sbor(self.bot, event_id),
-                view=view,
-                allowed_mentions=discord.AllowedMentions(roles=True),
+            staff_role = interaction.guild.get_role(staff_id) if staff_id else None
+            overwrites = visible_channel_overwrites(interaction.guild, bot_member=interaction.guild.me, staff_role=staff_role)
+
+            async def continue_setup(_component: discord.Interaction, selected: discord.TextChannel) -> str:
+                url = await self._publish_sbor(interaction, selected, role, event.value, str(event_time))
+                return f"Сбор опубликован: {url}"
+
+            await interaction.response.send_message(
+                "Канал сборов не настроен или больше не существует. Выберите текстовый канал либо создайте новый.",
+                view=ChannelSetupView(
+                    setting_key="sbor_channel_id", channel_name="семейные-сборы",
+                    guild_id=interaction.guild.id, actor_id=interaction.user.id,
+                    overwrites=overwrites, on_complete=continue_setup,
+                ), ephemeral=True,
             )
-            await self.bot.db.execute("UPDATE sbor_events SET message_id=? WHERE id=?", (message.id, event_id))
+            return
+        try:
+            url = await self._publish_sbor(interaction, channel, role, event.value, str(event_time))
         except discord.Forbidden:
-            await self.bot.db.execute("UPDATE sbor_events SET active=0 WHERE id=?", (event_id,))
             log.warning("Missing send/embed permission in sbor channel %s", channel.id)
             await interaction.response.send_message("У бота нет прав для публикации сбора.", ephemeral=True)
             return
         except discord.HTTPException:
-            await self.bot.db.execute("UPDATE sbor_events SET active=0 WHERE id=?", (event_id,))
-            log.exception("Failed to publish sbor %s", event_id)
+            log.exception("Failed to publish family event %s", event.value)
             await interaction.response.send_message("Не удалось опубликовать сбор.", ephemeral=True)
             return
-        await interaction.response.send_message(f"Сбор опубликован: {message.jump_url}", ephemeral=True)
+        await interaction.response.send_message(f"Сбор опубликован: {url}", ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:
