@@ -25,7 +25,7 @@ EXTENSIONS = (
     "cogs.reports",
     "cogs.admin",
     "cogs.apply",
-    "cogs.members",
+    #"cogs.members",
     "cogs.voice",
     "cogs.moderation",
     "cogs.system",

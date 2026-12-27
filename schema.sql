@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS temporary_voice_channels (
     owner_id INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS temporary_voice_rank_gates (
+    channel_id INTEGER PRIMARY KEY REFERENCES temporary_voice_channels(channel_id) ON DELETE CASCADE,
+    connect_snapshot TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id INTEGER NOT NULL,

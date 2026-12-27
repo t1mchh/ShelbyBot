@@ -2,16 +2,64 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import weakref
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
+from config import RANK_ROLE_IDS
 from utils import COLOR_GOLD, now_iso, shelby_embed
 
 log = logging.getLogger("shelby.voice")
 VOICE_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+GATE_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def member_rank(member: discord.Member) -> int:
+    roles = {role.id for role in member.roles}
+    return max((rank for rank, role_id in RANK_ROLE_IDS.items() if role_id in roles), default=0)
+
+
+def gate_lock(channel_id: int) -> asyncio.Lock:
+    lock = GATE_LOCKS.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        GATE_LOCKS[channel_id] = lock
+    return lock
+
+
+def gate_overwrites(channel: discord.VoiceChannel, owner: discord.Member) -> dict:
+    """Keep other permissions intact while restricting connect to the owner's rank or above."""
+    rank = member_rank(owner)
+    overwrites = channel.overwrites
+    for overwrite in overwrites.values():
+     overwrite.connect = None
+    everyone = overwrites.setdefault(channel.guild.default_role, discord.PermissionOverwrite())
+    everyone.connect = False
+    for number, role_id in RANK_ROLE_IDS.items():
+        role = channel.guild.get_role(role_id)
+        if role and number >= rank:
+            overwrites.setdefault(role, discord.PermissionOverwrite()).connect = True
+    overwrites.setdefault(owner, discord.PermissionOverwrite()).connect = True
+    if channel.guild.me:
+        overwrites.setdefault(channel.guild.me, discord.PermissionOverwrite()).connect = True
+    return overwrites
+
+
+async def restore_gate(channel: discord.VoiceChannel, snapshot: str) -> None:
+    original = json.loads(snapshot)
+    overwrites = channel.overwrites
+    for target in list(overwrites.keys()):
+        overwrite = overwrites[target]
+        key = str(target.id)
+        overwrite.connect = original.get(key)
+        # Удаляем пустые overwrite, которых не было до включения гейта
+        if key not in original and overwrite.is_empty():
+            del overwrites[target]
+    await channel.edit(overwrites=overwrites, reason="Снят порог семейного ранга")
 
 
 async def owned_room(interaction: discord.Interaction) -> tuple[discord.VoiceChannel, int] | None:
@@ -139,9 +187,15 @@ class VoiceControlView(discord.ui.View):
         if not channel:
             await interaction.followup.send("Комната не найдена или вы не её создатель.", ephemeral=True)
             return
+        gate = await interaction.client.db.fetchone(  # type: ignore[attr-defined]
+            "SELECT channel_id FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,)
+        )
+        if gate:
+            await interaction.followup.send("Сначала отключите ограничение по рангу.", ephemeral=True)
+            return
         overwrite = channel.overwrites_for(interaction.guild.default_role)  # type: ignore[union-attr]
         locked = overwrite.connect is not False
-        overwrite.connect = False if locked else True
+        overwrite.connect = not locked
         try:
             await channel.set_permissions(
                 interaction.guild.default_role, overwrite=overwrite,
@@ -157,14 +211,11 @@ class VoiceControlView(discord.ui.View):
 
     @discord.ui.button(label="Лимит", emoji="👥", style=discord.ButtonStyle.primary, custom_id="shelby:voice:limit")
     async def change_limit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        guild = interaction.guild
-        channel = guild.get_channel(interaction.channel_id) if guild else None
-        if isinstance(channel, discord.VoiceChannel):
-            # Opening a modal is the interaction's initial response; ownership
-            # and DB state are revalidated when the submitted form is handled.
-            await interaction.response.send_modal(VoiceLimitModal(channel.id, interaction.user.id, channel.user_limit))
-        else:
-            await interaction.response.send_message("Временная комната не найдена.", ephemeral=True)
+        channel = await self._owned(interaction)
+        if not channel:
+            await interaction.response.send_message("Комната не найдена или вы не её создатель.", ephemeral=True)
+            return
+        await interaction.response.send_modal(VoiceLimitModal(channel.id, interaction.user.id, channel.user_limit))
 
     @discord.ui.button(label="Кикнуть", emoji="👢", style=discord.ButtonStyle.danger, custom_id="shelby:voice:kick")
     async def kick_member(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -178,6 +229,62 @@ class VoiceControlView(discord.ui.View):
         else:
             await interaction.followup.send("Комната не найдена или вы не её создатель.", ephemeral=True)
 
+    @discord.ui.button(label="По рангу", emoji="🛡️", style=discord.ButtonStyle.secondary, custom_id="shelby:voice:rank")
+    async def rank_access(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        channel = await self._owned(interaction)
+        if not channel or not interaction.guild:
+            await interaction.followup.send("Комната не найдена или вы не её создатель.", ephemeral=True)
+            return
+        owner = interaction.guild.get_member(interaction.user.id)
+        db = interaction.client.db  # type: ignore[attr-defined]
+        async with gate_lock(channel.id):
+            row = await db.fetchone(
+                "SELECT connect_snapshot FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,)
+            )
+            try:
+                if row:
+                    await restore_gate(channel, row["connect_snapshot"])
+                    await db.execute("DELETE FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,))
+                    message = "Ограничение по рангу отключено."
+                else:
+                    rank = member_rank(owner) if owner else 0
+                    if not rank:
+                        await interaction.followup.send("У вас нет настроенной семейной ранговой роли.", ephemeral=True)
+                        return
+                    snapshot = json.dumps({str(target.id): overwrite.connect
+                                           for target, overwrite in channel.overwrites.items()})
+                    await db.execute(
+                        "INSERT INTO temporary_voice_rank_gates(channel_id,connect_snapshot) VALUES(?,?)",
+                        (channel.id, snapshot),
+                    )
+                    try:
+                        await channel.edit(overwrites=gate_overwrites(channel, owner),
+                                           reason=f"Доступ по рангу включён владельцем {owner.id}")
+                    except discord.HTTPException:
+                        await db.execute("DELETE FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,))
+                        raise
+
+                    # Отключаем тех, кто уже сидит в комнате ниже нужного ранга
+                    kicked = 0
+                    for member in list(channel.members):
+                        if member.id != owner.id and member_rank(member) < rank:
+                            try:
+                                await member.move_to(None, reason="Ниже порога семейного ранга")
+                                kicked += 1
+                            except discord.HTTPException:
+                                log.warning("Could not disconnect %s from %s during rank gate enable", member.id, channel.id)
+
+                    message = f"Вход разрешён участникам с семейным рангом {rank} и выше."
+                    if kicked:
+                        message += f" Отключено участников ниже ранга: {kicked}."
+            except discord.Forbidden:
+                message = "Боту не хватает прав для изменения доступа."
+            except discord.HTTPException:
+                log.exception("Could not change rank gate for voice %s", channel.id)
+                message = "Не удалось изменить доступ к комнате."
+        await interaction.followup.send(message, ephemeral=True)
+
 
 class VoiceCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -186,6 +293,62 @@ class VoiceCog(commands.Cog):
 
     async def cog_load(self) -> None:
         self.bot.add_view(VoiceControlView(self.bot))
+
+    @app_commands.command(name="voice_panel", description="Повторно открыть панель своей временной комнаты")
+    @app_commands.guild_only()
+    async def voice_panel(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        member = interaction.user
+        channel = member.voice.channel if isinstance(member, discord.Member) and member.voice else None
+        if not guild or not isinstance(channel, discord.VoiceChannel):
+            await interaction.followup.send("Сначала зайдите в свою временную комнату.", ephemeral=True)
+            return
+        row = await self.bot.db.fetchone(  # type: ignore[attr-defined]
+            "SELECT owner_id FROM temporary_voice_channels WHERE guild_id=? AND channel_id=?",
+            (guild.id, channel.id),
+        )
+        if not row or row["owner_id"] != member.id:
+            await interaction.followup.send("Вы не владелец этой комнаты.", ephemeral=True)
+            return
+        try:
+            await channel.send(embed=shelby_embed("Управление комнатой", "Панель доступна создателю комнаты.",
+                                                   color=COLOR_GOLD), view=VoiceControlView(self.bot))
+        except discord.HTTPException:
+            log.exception("Could not send voice panel to %s", channel.id)
+            await interaction.followup.send("Не удалось отправить панель в чат комнаты.", ephemeral=True)
+        else:
+            await interaction.followup.send("Панель отправлена в чат комнаты.", ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if member_rank(before) == member_rank(after):
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        rows = await db.fetchall(
+            """SELECT g.channel_id,g.connect_snapshot FROM temporary_voice_rank_gates g
+               JOIN temporary_voice_channels c ON c.channel_id=g.channel_id
+               WHERE c.guild_id=? AND c.owner_id=?""", (after.guild.id, after.id),
+        )
+        for row in rows:
+            channel = after.guild.get_channel(row["channel_id"])
+            if not isinstance(channel, discord.VoiceChannel):
+                continue
+            async with gate_lock(channel.id):
+                active = await db.fetchone(
+                    "SELECT channel_id FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,)
+                )
+                if not active:
+                    continue
+                try:
+                    if member_rank(after):
+                        await channel.edit(overwrites=gate_overwrites(channel, after),
+                                           reason="Изменился семейный ранг владельца комнаты")
+                    else:
+                        await restore_gate(channel, row["connect_snapshot"])
+                        await db.execute("DELETE FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,))
+                except discord.HTTPException:
+                    log.exception("Could not update rank gate for voice %s", channel.id)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -198,6 +361,29 @@ class VoiceCog(commands.Cog):
                 await self.bot.db.execute("DELETE FROM temporary_voice_channels WHERE channel_id=?", (row["channel_id"],))  # type: ignore[attr-defined]
             elif len(channel.members) == 0:
                 await self._delete_temp(channel)
+        gates = await self.bot.db.fetchall(  # type: ignore[attr-defined]
+            """SELECT g.channel_id,g.connect_snapshot,c.guild_id,c.owner_id
+               FROM temporary_voice_rank_gates g JOIN temporary_voice_channels c
+               ON c.channel_id=g.channel_id"""
+        )
+        for gate in gates:
+            guild = self.bot.get_guild(gate["guild_id"])
+            channel = guild.get_channel(gate["channel_id"]) if guild else None
+            owner = guild.get_member(gate["owner_id"]) if guild else None
+            if not isinstance(channel, discord.VoiceChannel) or not guild or guild.unavailable:
+                continue
+            async with gate_lock(channel.id):
+                try:
+                    if owner and member_rank(owner):
+                        await channel.edit(overwrites=gate_overwrites(channel, owner),
+                                           reason="Восстановление доступа по рангу")
+                    else:
+                        await restore_gate(channel, gate["connect_snapshot"])
+                        await self.bot.db.execute(  # type: ignore[attr-defined]
+                            "DELETE FROM temporary_voice_rank_gates WHERE channel_id=?", (channel.id,)
+                        )
+                except discord.HTTPException:
+                    log.exception("Could not restore rank gate for voice %s", channel.id)
         self._cleanup_done = True
 
     @commands.Cog.listener()
@@ -223,9 +409,8 @@ class VoiceCog(commands.Cog):
                             (active["channel_id"],),
                         )  # type: ignore[attr-defined]
                         active = None
-                    elif len(active_channel.members) == 0:
-                        if await self._delete_temp(active_channel):
-                            active = None
+                    elif len(active_channel.members) == 0 and await self._delete_temp(active_channel):
+                        active = None
                 category = guild.get_channel(category_id) if category_id else None
                 if active:
                     log.info("Member %s already owns a temporary voice room", member.id)
