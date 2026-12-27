@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -31,6 +32,42 @@ DAILY = (
     ("Теневая лаборатория", ("18:45",)),
     ("Захват бизнеса", ("22:30",)),
 )
+
+DAY_MAP = {
+    "пн": 0, "пон": 0, "mon": 0, "0": 0,
+    "вт": 1, "вто": 1, "tue": 1, "1": 1,
+    "ср": 2, "сре": 2, "wed": 2, "2": 2,
+    "чт": 3, "чет": 3, "thu": 3, "3": 3,
+    "пт": 4, "пят": 4, "fri": 4, "4": 4,
+    "сб": 5, "суб": 5, "sat": 5, "5": 5,
+    "вс": 6, "вос": 6, "sun": 6, "6": 6,
+}
+DAY_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+CLOCK_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_days(raw: str) -> str | None:
+    """Return comma-separated weekday ints '0,2,4' or '' for every day; None if invalid."""
+    text = raw.strip().lower()
+    if not text or text in ("ежедневно", "каждый день", "все", "all", "daily", "*"):
+        return ""
+    parts = [p.strip() for p in re.split(r"[,;\s]+", text) if p.strip()]
+    result: list[int] = []
+    for p in parts:
+        if p not in DAY_MAP:
+            return None
+        val = DAY_MAP[p]
+        if val not in result:
+            result.append(val)
+    result.sort()
+    return ",".join(str(d) for d in result)
+
+
+def format_days(days_str: str) -> str:
+    if not days_str:
+        return "Ежедневно"
+    nums = [int(x) for x in days_str.split(",") if x.isdigit()]
+    return ", ".join(DAY_NAMES[n] for n in nums if 0 <= n <= 6)
 
 
 def events_for(day: datetime) -> list[tuple[str, str, str]]:
@@ -103,6 +140,20 @@ class RemindersCog(commands.Cog):
         self.bot = bot
 
     async def cog_load(self) -> None:
+        db = self.bot.db  # type: ignore[attr-defined]
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS custom_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                clock TEXT NOT NULL,
+                days TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
         self.reminders.start()
 
     def cog_unload(self) -> None:
@@ -172,6 +223,107 @@ class RemindersCog(commands.Cog):
         current_body = await db.get_setting(guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY
         await interaction.response.send_modal(ReminderTextModal(str(current_title), str(current_body)))
 
+    # --- Кастомные МП (хранятся в БД, без правки кода) ---
+
+    @app_commands.command(name="event_add", description="Добавить кастомное МП в автонапоминания (без правки кода)")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    @app_commands.describe(
+        name="Название МП (например: Рейд)",
+        time="Время начала по МСК в формате ЧЧ:ММ (например: 21:00)",
+        days="Дни недели: пн,ср,пт или 0,2,4 или 'ежедневно'",
+        note="Дополнительная заметка (необязательно)",
+    )
+    async def event_add(
+        self,
+        interaction: discord.Interaction,
+        name: str,
+        time: str,
+        days: str = "ежедневно",
+        note: str = "",
+    ) -> None:
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна только администраторам.", ephemeral=True)
+            return
+        clock = time.strip()
+        if not CLOCK_RE.match(clock):
+            await interaction.response.send_message("Неверный формат времени. Используйте `ЧЧ:ММ`, например `21:00`.", ephemeral=True)
+            return
+        parsed_days = parse_days(days)
+        if parsed_days is None:
+            await interaction.response.send_message(
+                "Не удалось распознать дни. Укажите например: `пн,ср,пт`, `сб,вс` или `ежедневно`.",
+                ephemeral=True,
+            )
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        event_id = await db.execute(
+            "INSERT INTO custom_events(guild_id, name, clock, days, note, enabled) VALUES(?,?,?,?,?,1)",
+            (guild.id, name.strip()[:100], clock, parsed_days, note.strip()[:300]),
+        )
+        embed = shelby_embed(
+            "Кастомное МП добавлено",
+            f"**ID:** `{event_id}`\n"
+            f"**Название:** {name.strip()}\n"
+            f"**Время:** {clock} МСК\n"
+            f"**Дни:** {format_days(parsed_days)}"
+            + (f"\n**Заметка:** {note.strip()}" if note.strip() else ""),
+            color=COLOR_GOLD,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="event_list", description="Показать список кастомных МП")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def event_list(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна только администраторам.", ephemeral=True)
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        rows = await db.fetchall(
+            "SELECT id, name, clock, days, note FROM custom_events WHERE guild_id=? AND enabled=1 ORDER BY clock, id",
+            (guild.id,),
+        )
+        if not rows:
+            await interaction.response.send_message(
+                "Кастомных МП пока нет. Добавить — `/event_add`.",
+                ephemeral=True,
+            )
+            return
+        lines = []
+        for r in rows:
+            line = f"**`#{r['id']}`** • **{r['name']}** — `{r['clock']} МСК` ({format_days(r['days'])})"
+            if r["note"]:
+                line += f"\n> {r['note']}"
+            lines.append(line)
+        embed = shelby_embed("Кастомные МП", "\n".join(lines), color=COLOR_GOLD)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="event_remove", description="Удалить кастомное МП по ID")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    @app_commands.describe(event_id="ID кастомного МП из /event_list")
+    async def event_remove(self, interaction: discord.Interaction, event_id: int) -> None:
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна только администраторам.", ephemeral=True)
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        row = await db.fetchone(
+            "SELECT name FROM custom_events WHERE guild_id=? AND id=?",
+            (guild.id, event_id),
+        )
+        if not row:
+            await interaction.response.send_message(f"Кастомное МП с ID `{event_id}` не найдено.", ephemeral=True)
+            return
+        await db.execute("DELETE FROM custom_events WHERE guild_id=? AND id=?", (guild.id, event_id))
+        await interaction.response.send_message(
+            f"Кастомное МП **`#{event_id}` {row['name']}** удалено из автонапоминаний.",
+            ephemeral=True,
+        )
+
     @tasks.loop(seconds=30)
     async def reminders(self) -> None:
         now = datetime.now(MSK)
@@ -194,6 +346,20 @@ class RemindersCog(commands.Cog):
             except Exception:
                 log.exception("Could not send family reminder in guild %s", guild.id)
 
+    async def _custom_events_for(self, guild_id: int, day: datetime) -> list[tuple[str, str, str]]:
+        db = self.bot.db  # type: ignore[attr-defined]
+        rows = await db.fetchall(
+            "SELECT name, clock, days, note FROM custom_events WHERE guild_id=? AND enabled=1",
+            (guild_id,),
+        )
+        wd = str(day.weekday())
+        result: list[tuple[str, str, str]] = []
+        for r in rows:
+            days_str = str(r["days"] or "")
+            if not days_str or wd in days_str.split(","):
+                result.append((r["name"], r["clock"], r["note"] or ""))
+        return result
+
     async def _send_due(
         self,
         guild: discord.Guild,
@@ -205,14 +371,13 @@ class RemindersCog(commands.Cog):
         title_tpl: str,
         body_tpl: str,
     ) -> None:
-        # The next event may be tomorrow when the reminder falls before midnight.
         for day_offset in range(3):
             day = now + timedelta(days=day_offset)
-            for name, clock, note in events_for(day):
+            all_events = events_for(day) + await self._custom_events_for(guild.id, day)
+            for name, clock, note in all_events:
                 hour, minute = map(int, clock.split(":"))
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
                 offsets = range(lead, 0, -repeat) if repeat > 0 else (lead,)
-                # Only send the latest due reminder after a short interruption.
                 due_offsets = [offset for offset in offsets if start - timedelta(minutes=offset) <= now < start]
                 if not due_offsets:
                     continue
