@@ -345,6 +345,17 @@ class ModerationCog(commands.Cog):
         if not await self._staff_check(interaction):
             return
         guild = interaction.guild
+        active_count = await self.bot.db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM warnings WHERE guild_id=? AND user_id=?",
+            (guild.id, member.id),
+        )
+        if active_count and active_count["cnt"] >= 3:
+            await interaction.followup.send(
+                f"У {member.mention} уже максимальное количество выговоров (**3/3**). "
+                "Сначала снимите лишние через `/unwarn` или `/clear_warns`, либо кикните участника.",
+                ephemeral=True,
+            )
+            return
         warning_id = await self.bot.db.execute(  # type: ignore[attr-defined]
             "INSERT INTO warnings(guild_id,user_id,moderator_id,reason,created_at) VALUES(?,?,?,?,?)",
             (guild.id, member.id, interaction.user.id, reason[:1000], now_iso()),

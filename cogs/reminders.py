@@ -15,6 +15,13 @@ MSK = timezone(timedelta(hours=3), "MSK")
 DEFAULT_MINUTES_BEFORE = 15
 DEFAULT_REPEAT_MINUTES = 0
 
+DEFAULT_REMINDER_TITLE = "🥃 {event} | Сбор семьи"
+DEFAULT_REMINDER_BODY = (
+    "Старт в **{time} МСК** (осталось ~**{minutes} мин.**).\n\n"
+    "Заряжаемся, берём всё нужное и заходим в войс. "
+    "Подтягивайтесь без опозданий — работаем слаженно!"
+)
+
 DAILY = (
     ("Война за ресурсы", ("00:00", "02:00", "05:00", "07:00", "09:00", "13:15", "14:05", "17:15")),
     ("Захват литейного завода", ("14:55",)),
@@ -43,6 +50,54 @@ def event_note(name: str, clock: str, day: datetime) -> str:
     return "Без рейтинга."
 
 
+def format_reminder_text(template: str, fallback: str, *, event: str, time: str, minutes: int) -> str:
+    try:
+        return template.format(event=event, time=time, minutes=minutes)
+    except (KeyError, ValueError, IndexError):
+        log.warning("Invalid reminder template syntax, falling back to default: %r", template)
+        return fallback.format(event=event, time=time, minutes=minutes)
+
+
+class ReminderTextModal(discord.ui.Modal, title="Текст автонапоминаний"):
+    title_input = discord.ui.TextInput(
+        label="Заголовок ({event}, {time}, {minutes})",
+        max_length=200,
+    )
+    body_input = discord.ui.TextInput(
+        label="Основной текст ({event}, {time}, {minutes})",
+        style=discord.TextStyle.paragraph,
+        max_length=1500,
+    )
+
+    def __init__(self, current_title: str, current_body: str):
+        super().__init__(timeout=300)
+        self.title_input.default = current_title
+        self.body_input.default = current_body
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
+            return
+        new_title = str(self.title_input.value).strip()
+        new_body = str(self.body_input.value).strip()
+        db = interaction.client.db  # type: ignore[attr-defined]
+        await db.set_setting(interaction.guild.id, "reminder_title_tpl", new_title)
+        await db.set_setting(interaction.guild.id, "reminder_body_tpl", new_body)
+
+        preview_title = format_reminder_text(
+            new_title, DEFAULT_REMINDER_TITLE, event="Захват завода РП-тикетов", time="20:55", minutes=5
+        )
+        preview_body = format_reminder_text(
+            new_body, DEFAULT_REMINDER_BODY, event="Захват завода РП-тикетов", time="20:55", minutes=5
+        )
+        embed = shelby_embed(preview_title, preview_body, color=COLOR_GOLD)
+        await interaction.response.send_message(
+            "Текст напоминаний обновлён! Вот как это будет выглядеть:",
+            embed=embed,
+            ephemeral=True,
+        )
+
+
 class RemindersCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -55,14 +110,21 @@ class RemindersCog(commands.Cog):
 
     @app_commands.command(name="reminder_setup", description="Настроить уведомления о семейных событиях")
     @app_commands.default_permissions(administrator=True)
-    @app_commands.describe(channel="Канал уведомлений", role="Роль для упоминания",
-                           minutes_before="За сколько минут начать уведомления",
-                           repeat_minutes="Интервал повторов в минутах, 0 — один раз",
-                           enabled="Включить уведомления")
+    @app_commands.describe(
+        channel="Канал уведомлений",
+        role="Роль для упоминания",
+        minutes_before="За сколько минут начать уведомления",
+        repeat_minutes="Интервал повторов в минутах, 0 — один раз",
+        enabled="Включить уведомления",
+    )
     async def reminder_setup(
-        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None,
-        role: discord.Role | None = None, minutes_before: app_commands.Range[int, 1, 1440] | None = None,
-        repeat_minutes: app_commands.Range[int, 0, 1440] | None = None, enabled: bool | None = None,
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | None = None,
+        role: discord.Role | None = None,
+        minutes_before: app_commands.Range[int, 1, 1440] | None = None,
+        repeat_minutes: app_commands.Range[int, 0, 1440] | None = None,
+        enabled: bool | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -97,6 +159,19 @@ class RemindersCog(commands.Cog):
         )
         await interaction.followup.send(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
+    @app_commands.command(name="reminder_text", description="Изменить заголовок и текст автонапоминаний")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def reminder_text(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Команда доступна только администраторам.", ephemeral=True)
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        current_title = await db.get_setting(guild.id, "reminder_title_tpl") or DEFAULT_REMINDER_TITLE
+        current_body = await db.get_setting(guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY
+        await interaction.response.send_modal(ReminderTextModal(str(current_title), str(current_body)))
+
     @tasks.loop(seconds=30)
     async def reminders(self) -> None:
         now = datetime.now(MSK)
@@ -113,13 +188,22 @@ class RemindersCog(commands.Cog):
                 role = guild.get_role(role_id) if role_id else None
                 lead = settings.get("reminder_minutes_before", DEFAULT_MINUTES_BEFORE)
                 repeat = settings.get("reminder_repeat_minutes", DEFAULT_REPEAT_MINUTES)
-                await self._send_due(guild, channel, role, now, lead, repeat)
+                title_tpl = str(settings.get("reminder_title_tpl") or DEFAULT_REMINDER_TITLE)
+                body_tpl = str(settings.get("reminder_body_tpl") or DEFAULT_REMINDER_BODY)
+                await self._send_due(guild, channel, role, now, lead, repeat, title_tpl, body_tpl)
             except Exception:
                 log.exception("Could not send family reminder in guild %s", guild.id)
 
     async def _send_due(
-        self, guild: discord.Guild, channel: discord.TextChannel, role: discord.Role | None,
-        now: datetime, lead: int, repeat: int,
+        self,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        role: discord.Role | None,
+        now: datetime,
+        lead: int,
+        repeat: int,
+        title_tpl: str,
+        body_tpl: str,
     ) -> None:
         # The next event may be tomorrow when the reminder falls before midnight.
         for day_offset in range(3):
@@ -145,14 +229,16 @@ class RemindersCog(commands.Cog):
                     continue
                 minutes = max(1, int((start - now).total_seconds() // 60 + 0.999))
                 extra = note or event_note(name, clock, day)
-                embed = shelby_embed(
-                    f"🥃 Семейный сбор • {name}",
-                    f"Начало в **{clock} МСК**. До начала примерно {minutes} мин.\n"
-                    "Готовьтесь и выходите на связь." + (f"\n{extra}" if extra else ""),
-                    color=COLOR_GOLD,
+                title = format_reminder_text(title_tpl, DEFAULT_REMINDER_TITLE, event=name, time=clock, minutes=minutes)
+                body = format_reminder_text(body_tpl, DEFAULT_REMINDER_BODY, event=name, time=clock, minutes=minutes)
+                if extra:
+                    body += f"\n\n{extra}"
+                embed = shelby_embed(title, body, color=COLOR_GOLD)
+                await channel.send(
+                    content=role.mention if role else None,
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False),
                 )
-                await channel.send(content=role.mention if role else None, embed=embed,
-                                   allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False))
 
     @reminders.before_loop
     async def before_reminders(self) -> None:
