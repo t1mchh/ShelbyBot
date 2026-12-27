@@ -138,3 +138,7 @@ def shelby_embed(
 
 def is_staff(member: discord.Member, staff_role_id: int) -> bool:
     return member.guild_permissions.administrator or any(role.id == staff_role_id for role in member.roles)
+
+
+def is_guild_owner(interaction: discord.Interaction) -> bool:
+    return interaction.guild is not None and interaction.user.id == interaction.guild.owner_id

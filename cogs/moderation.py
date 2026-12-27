@@ -119,10 +119,143 @@ class KickWarningView(discord.ui.View):
         self.add_item(KickWarningButton(guild_id, member_id))
 
 
+class NukeConfirmView(discord.ui.View):
+    def __init__(self, cog: ModerationCog, actor_id: int, channel: discord.TextChannel):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.actor_id = actor_id
+        self.channel = channel
+        self.used = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.actor_id:
+            await interaction.response.send_message("Подтверждение доступно только инициатору.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Подтвердить полную очистку", emoji="✅", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self.used:
+            await interaction.followup.send("Подтверждение уже обработано.", ephemeral=True)
+            return
+        self.used = True
+        guild = interaction.guild
+        if not guild or not await self.cog._can_moderate(interaction):
+            await interaction.followup.send("Недостаточно прав.", ephemeral=True)
+            return
+        channel = guild.get_channel(self.channel.id)
+        if not isinstance(channel, discord.TextChannel) or interaction.channel_id != channel.id:
+            await interaction.followup.send("Канал больше недоступен.", ephemeral=True)
+            return
+        log_id = await self.cog.bot.db.get_setting(guild.id, "mod_log_channel_id")  # type: ignore[attr-defined]
+        if log_id == channel.id:
+            await interaction.followup.send("Нельзя пересоздать канал аудита. Сначала измените настройку.", ephemeral=True)
+            return
+        replacement = None
+        try:
+            replacement = await channel.clone(reason=f"Очистка по запросу {self.actor_id}")
+            await replacement.edit(position=channel.position, reason="Восстановление позиции канала")
+            await channel.delete(reason=f"Очистка по запросу {self.actor_id}")
+        except discord.HTTPException:
+            log.exception("Could not replace channel %s", channel.id)
+            if replacement:
+                try:
+                    await replacement.delete(reason="Отмена незавершённой очистки")
+                except discord.HTTPException:
+                    log.exception("Could not remove replacement channel %s", replacement.id)
+            await interaction.followup.send("Очистка не завершена. Проверьте права бота.", ephemeral=True)
+            return
+        # Preserve configured destinations when Discord assigns a new channel ID.
+        await self.cog.bot.db.execute(  # type: ignore[attr-defined]
+            "UPDATE guild_settings SET value=? WHERE guild_id=? AND value=? "
+            "AND key IN ('sbor_channel_id','reports_channel_id','apply_channel_id',"
+            "'apply_review_channel_id','welcome_channel_id')",
+            (replacement.id, guild.id, channel.id),
+        )
+        try:
+            await replacement.send("Канал очищен старшим составом.")
+        except discord.HTTPException:
+            log.exception("Could not notify replacement channel %s", replacement.id)
+        await self.cog._write_log(guild, shelby_embed(
+            "Канал очищен", f"{interaction.user.mention} пересоздал канал <#{replacement.id}> (старый ID {channel.id}).",
+            color=COLOR_GOLD,
+        ))
+        await interaction.followup.send(f"Канал пересоздан: {replacement.mention}.", ephemeral=True)
+
+    @discord.ui.button(label="Отмена", emoji="❌", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.used = True
+        await interaction.response.edit_message(content="Очистка отменена.", view=None)
+
+
 class ModerationCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._warn_role_lock = asyncio.Lock()
+
+    async def _can_moderate(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id")  # type: ignore[attr-defined]
+        return is_staff(interaction.user, staff_id or 0)
+
+    @app_commands.command(name="clear", description="Удалить сообщения из текущего канала")
+    async def clear(self, interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100],
+                    user: discord.Member | None = None) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await self._can_moderate(interaction) or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.followup.send("Доступно старшему составу и администраторам в текстовом канале.", ephemeral=True)
+            return
+        try:
+            messages = await interaction.channel.purge(
+                limit=amount, check=(lambda m: m.author.id == user.id) if user else None,
+                reason=f"Очистка по запросу {interaction.user.id}",
+            )
+        except discord.Forbidden:
+            await interaction.followup.send("Боту не хватает прав удалять сообщения.", ephemeral=True)
+            return
+        except discord.HTTPException:
+            log.exception("Could not purge channel %s", interaction.channel_id)
+            await interaction.followup.send("Discord не завершил очистку. Проверьте журнал канала.", ephemeral=True)
+            return
+        await self._write_log(interaction.guild, shelby_embed(
+            "Очистка сообщений", f"{interaction.user.mention} удалил {len(messages)} сообщений в {interaction.channel.mention}.",
+            color=COLOR_GOLD,
+        ))
+        await interaction.followup.send(f"Удалено сообщений: **{len(messages)}**.", ephemeral=True)
+
+    @app_commands.command(name="nuke_channel", description="Пересоздать текущий текстовый канал")
+    async def nuke_channel(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await self._can_moderate(interaction) or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.followup.send("Доступно старшему составу и администраторам в текстовом канале.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            "Удалить текущий канал и всю его историю? Это действие необратимо.",
+            view=NukeConfirmView(self, interaction.user.id, interaction.channel), ephemeral=True,
+        )
+
+    @app_commands.command(name="slowmode", description="Установить медленный режим")
+    async def slowmode(self, interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if not await self._can_moderate(interaction) or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.followup.send("Доступно старшему составу и администраторам в текстовом канале.", ephemeral=True)
+            return
+        try:
+            await interaction.channel.edit(slowmode_delay=seconds, reason=f"Изменил {interaction.user.id}")
+        except discord.Forbidden:
+            await interaction.followup.send("Боту не хватает прав изменить канал.", ephemeral=True)
+            return
+        except discord.HTTPException:
+            log.exception("Could not update slowmode")
+            await interaction.followup.send("Не удалось изменить медленный режим.", ephemeral=True)
+            return
+        await self._write_log(interaction.guild, shelby_embed(
+            "Медленный режим", f"{interaction.user.mention} установил {seconds} с в {interaction.channel.mention}.",
+            color=COLOR_GOLD,
+        ))
+        await interaction.followup.send(f"Медленный режим установлен на **{seconds} с**.", ephemeral=True)
 
     async def _staff_check(self, interaction: discord.Interaction) -> bool:
         guild = interaction.guild

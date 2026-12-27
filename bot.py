@@ -27,6 +27,7 @@ EXTENSIONS = (
     "cogs.members",
     "cogs.voice",
     "cogs.moderation",
+    "cogs.system",
 )
 
 
@@ -46,6 +47,16 @@ class ShelbyBot(commands.Bot):
     async def _on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError,
     ) -> None:
+        if isinstance(error, app_commands.CheckFailure):
+            message = getattr(error, "message", None) or "⛔ Недостаточно прав для этой команды."
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(message, ephemeral=True)
+                else:
+                    await interaction.response.send_message(message, ephemeral=True)
+            except discord.HTTPException:
+                logger.exception("Could not send permission response")
+            return
         logger.error(
             "Unhandled slash-command error for %s",
             interaction.command.qualified_name if interaction.command else "unknown command",
