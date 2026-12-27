@@ -1,0 +1,163 @@
+"""Scheduled family event reminders in Moscow time."""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from utils import COLOR_GOLD, shelby_embed
+
+log = logging.getLogger("shelby.reminders")
+MSK = timezone(timedelta(hours=3), "MSK")
+DEFAULT_MINUTES_BEFORE = 15
+DEFAULT_REPEAT_MINUTES = 0
+
+DAILY = (
+    ("Война за ресурсы", ("00:00", "02:00", "05:00", "07:00", "09:00", "13:15", "14:05", "17:15")),
+    ("Захват литейного завода", ("14:55",)),
+    ("Оставленные компоненты", ("16:05",)),
+    ("Захват завода РП-тикетов", ("16:35", "20:55")),
+    ("Ограбление оружейного завода", ("18:05", "19:45")),
+    ("Теневая лаборатория", ("18:45",)),
+    ("Захват бизнеса", ("22:30",)),
+)
+
+
+def events_for(day: datetime) -> list[tuple[str, str, str]]:
+    events = [(name, clock, "") for name, times in DAILY for clock in times]
+    if day.weekday() in (0, 2, 5):
+        events.append(("Ограбление банка", "21:55", "Регистрация с 21:25 до 21:55."))
+    else:
+        events.append(("Захват авианосца", "21:55", ""))
+    return events
+
+
+def event_note(name: str, clock: str, day: datetime) -> str:
+    if name != "Война за ресурсы":
+        return ""
+    if clock in ("13:15", "14:05", "17:15") and day.weekday() in (0, 2, 4, 6):
+        return "Рейтинговая ВЗР · победа приносит 30 очков."
+    return "Без рейтинга."
+
+
+class RemindersCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    async def cog_load(self) -> None:
+        self.reminders.start()
+
+    def cog_unload(self) -> None:
+        self.reminders.cancel()
+
+    @app_commands.command(name="reminder_setup", description="Настроить уведомления о семейных событиях")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(channel="Канал уведомлений", role="Роль для упоминания",
+                           minutes_before="За сколько минут начать уведомления",
+                           repeat_minutes="Интервал повторов в минутах, 0 — один раз",
+                           enabled="Включить уведомления")
+    async def reminder_setup(
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None,
+        role: discord.Role | None = None, minutes_before: app_commands.Range[int, 1, 1440] | None = None,
+        repeat_minutes: app_commands.Range[int, 0, 1440] | None = None, enabled: bool | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.followup.send("Команда доступна администраторам сервера.", ephemeral=True)
+            return
+        if role and role.is_default():
+            await interaction.followup.send("Выберите роль кроме @everyone.", ephemeral=True)
+            return
+        values = {
+            "reminder_channel_id": channel.id if channel else None,
+            "reminder_role_id": role.id if role else None,
+            "reminder_minutes_before": minutes_before,
+            "reminder_repeat_minutes": repeat_minutes,
+            "reminder_enabled": int(enabled) if enabled is not None else None,
+        }
+        db = self.bot.db  # type: ignore[attr-defined]
+        for key, value in values.items():
+            if value is not None:
+                await db.set_setting(guild.id, key, value)
+        settings = await db.get_all_settings(guild.id)
+        channel_id = settings.get("reminder_channel_id", settings.get("sbor_channel_id"))
+        role_id = settings.get("reminder_role_id", settings.get("staff_role_id"))
+        embed = shelby_embed(
+            "Настройки напоминаний",
+            f"Канал — {f'<#{channel_id}>' if channel_id else 'не настроен'}\n"
+            f"Роль — {f'<@&{role_id}>' if role_id else 'не настроена'}\n"
+            f"Начать за {settings.get('reminder_minutes_before', DEFAULT_MINUTES_BEFORE)} мин.\n"
+            f"Повтор — {settings.get('reminder_repeat_minutes', DEFAULT_REPEAT_MINUTES)} мин. (0 — один раз)\n"
+            f"Уведомления — {'включены' if settings.get('reminder_enabled', 1) else 'выключены'}",
+            color=COLOR_GOLD,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @tasks.loop(seconds=30)
+    async def reminders(self) -> None:
+        now = datetime.now(MSK)
+        for guild in self.bot.guilds:
+            try:
+                settings = await self.bot.db.get_all_settings(guild.id)  # type: ignore[attr-defined]
+                if not settings.get("reminder_enabled", 1):
+                    continue
+                channel_id = settings.get("reminder_channel_id", settings.get("sbor_channel_id"))
+                channel = guild.get_channel(channel_id) if channel_id else None
+                if not isinstance(channel, discord.TextChannel):
+                    continue
+                role_id = settings.get("reminder_role_id", settings.get("staff_role_id"))
+                role = guild.get_role(role_id) if role_id else None
+                lead = settings.get("reminder_minutes_before", DEFAULT_MINUTES_BEFORE)
+                repeat = settings.get("reminder_repeat_minutes", DEFAULT_REPEAT_MINUTES)
+                await self._send_due(guild, channel, role, now, lead, repeat)
+            except Exception:
+                log.exception("Could not send family reminder in guild %s", guild.id)
+
+    async def _send_due(
+        self, guild: discord.Guild, channel: discord.TextChannel, role: discord.Role | None,
+        now: datetime, lead: int, repeat: int,
+    ) -> None:
+        # The next event may be tomorrow when the reminder falls before midnight.
+        for day_offset in range(3):
+            day = now + timedelta(days=day_offset)
+            for name, clock, note in events_for(day):
+                hour, minute = map(int, clock.split(":"))
+                start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                offsets = range(lead, 0, -repeat) if repeat > 0 else (lead,)
+                # Only send the latest due reminder after a short interruption.
+                due_offsets = [offset for offset in offsets if start - timedelta(minutes=offset) <= now < start]
+                if not due_offsets:
+                    continue
+                offset = min(due_offsets)
+                occurrence = f"{start.date()}|{clock}|{name}|{offset}"
+                db = self.bot.db  # type: ignore[attr-defined]
+                async with db.connection.execute(
+                    "INSERT OR IGNORE INTO scheduled_reminders(guild_id,occurrence) VALUES(?,?)",
+                    (guild.id, occurrence),
+                ) as cursor:
+                    claimed = cursor.rowcount == 1
+                await db.connection.commit()
+                if not claimed:
+                    continue
+                minutes = max(1, int((start - now).total_seconds() // 60 + 0.999))
+                extra = note or event_note(name, clock, day)
+                embed = shelby_embed(
+                    f"🥃 Семейный сбор • {name}",
+                    f"Начало в **{clock} МСК**. До начала примерно {minutes} мин.\n"
+                    "Готовьтесь и выходите на связь." + (f"\n{extra}" if extra else ""),
+                    color=COLOR_GOLD,
+                )
+                await channel.send(content=role.mention if role else None, embed=embed,
+                                   allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False))
+
+    @reminders.before_loop
+    async def before_reminders(self) -> None:
+        await self.bot.wait_until_ready()
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(RemindersCog(bot))

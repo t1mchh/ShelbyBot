@@ -21,6 +21,7 @@ log = logging.getLogger("shelby.http")
 logger = logging.getLogger("shelby.bot")
 EXTENSIONS = (
     "cogs.sbor",
+    "cogs.reminders",
     "cogs.reports",
     "cogs.admin",
     "cogs.apply",

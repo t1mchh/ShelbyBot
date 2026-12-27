@@ -1,5 +1,11 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS scheduled_reminders (
+    guild_id INTEGER NOT NULL,
+    occurrence TEXT NOT NULL,
+    PRIMARY KEY (guild_id, occurrence)
+);
+
 CREATE TABLE IF NOT EXISTS guild_settings (
     guild_id INTEGER NOT NULL,
     key TEXT NOT NULL,
