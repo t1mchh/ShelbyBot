@@ -7,9 +7,10 @@ from pathlib import Path
 
 import discord
 from aiohttp import web
+from discord import app_commands
 from discord.ext import commands
 
-from cogs.apply import ApplyButton, ApplicationCloseButton
+from cogs.apply import ApplyButton, DecisionButton
 from cogs.moderation import KickWarningButton
 from cogs.reports import LegacyPaidButton, ReportActionButton, ReportPanelView
 from cogs.sbor import SborButton
@@ -17,6 +18,7 @@ from database import Database
 
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("shelby.http")
+logger = logging.getLogger("shelby.bot")
 EXTENSIONS = (
     "cogs.sbor",
     "cogs.reports",
@@ -37,8 +39,26 @@ class ShelbyBot(commands.Bot):
         # This bot only uses slash commands and component interactions; an
         # empty prefix disables prefix parsing and discord.py's intent warning.
         super().__init__(command_prefix=(), help_command=None, intents=intents)
+        self.tree.on_error = self._on_app_command_error
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
         self._web_runner: web.AppRunner | None = None
+
+    async def _on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError,
+    ) -> None:
+        logger.error(
+            "Unhandled slash-command error for %s",
+            interaction.command.qualified_name if interaction.command else "unknown command",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        message = "Команда завершилась с ошибкой. Попробуйте позже; если проблема повторится, сообщите администрации."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            logger.exception("Could not send slash-command error response")
 
     @staticmethod
     async def _health(request: web.Request) -> web.Response:
@@ -70,16 +90,16 @@ class ShelbyBot(commands.Bot):
         await self.db.open(str(ROOT / "schema.sql"))
         for extension in EXTENSIONS:
             await self.load_extension(extension)
-        await self.db.execute("UPDATE applications SET status='failed' WHERE status='creating'")
+        await self.db.execute("UPDATE applications SET review_claim_id=NULL WHERE status='pending'")
         self.add_dynamic_items(
             SborButton, ReportActionButton, LegacyPaidButton, ApplyButton,
-            ApplicationCloseButton, KickWarningButton,
+            DecisionButton, KickWarningButton,
         )
         self.add_view(ReportPanelView())
         try:
             await self.tree.sync()
         except discord.HTTPException:
-            self.logger.exception("Slash command synchronization failed")
+            logger.exception("Slash command synchronization failed")
 
     async def close(self) -> None:
         try:

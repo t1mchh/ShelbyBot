@@ -26,7 +26,6 @@ async def owned_room(interaction: discord.Interaction) -> tuple[discord.VoiceCha
     if not row:
         return None
     if row["owner_id"] != interaction.user.id:
-        await interaction.response.send_message("Управлять комнатой может только её создатель.", ephemeral=True)
         return None
     return channel, int(row["owner_id"])
 
@@ -46,8 +45,9 @@ class VoiceLimitModal(discord.ui.Modal, title="Лимит участников")
         self.limit.default = str(current_limit)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if interaction.user.id != self.owner_id or not interaction.guild:
-            await interaction.response.send_message("Изменить лимит может только создатель комнаты.", ephemeral=True)
+            await interaction.followup.send("Изменить лимит может только создатель комнаты.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(self.channel_id)
         row = await interaction.client.db.fetchone(  # type: ignore[attr-defined]
@@ -55,25 +55,25 @@ class VoiceLimitModal(discord.ui.Modal, title="Лимит участников")
             (interaction.guild.id, self.channel_id),
         )
         if not isinstance(channel, discord.VoiceChannel) or not row or row["owner_id"] != interaction.user.id:
-            await interaction.response.send_message("Комната уже недоступна.", ephemeral=True)
+            await interaction.followup.send("Комната уже недоступна.", ephemeral=True)
             return
         try:
             amount = int(str(self.limit.value))
         except ValueError:
-            await interaction.response.send_message("Введите целое число от 0 до 99.", ephemeral=True)
+            await interaction.followup.send("Введите целое число от 0 до 99.", ephemeral=True)
             return
         if not 0 <= amount <= 99:
-            await interaction.response.send_message("Лимит должен быть от 0 до 99.", ephemeral=True)
+            await interaction.followup.send("Лимит должен быть от 0 до 99.", ephemeral=True)
             return
         try:
             await channel.edit(user_limit=amount, reason=f"Лимит изменён владельцем {interaction.user.id}")
         except discord.Forbidden:
-            await interaction.response.send_message("Боту не хватает прав изменить комнату.", ephemeral=True)
+            await interaction.followup.send("Боту не хватает прав изменить комнату.", ephemeral=True)
         except discord.HTTPException:
             log.exception("Could not change voice limit for channel %s", channel.id)
-            await interaction.response.send_message("Не удалось изменить лимит. Попробуйте позже.", ephemeral=True)
+            await interaction.followup.send("Не удалось изменить лимит. Попробуйте позже.", ephemeral=True)
         else:
-            await interaction.response.send_message("Лимит комнаты обновлён.", ephemeral=True)
+            await interaction.followup.send("Лимит комнаты обновлён.", ephemeral=True)
 
 
 class KickMemberView(discord.ui.View):
@@ -95,8 +95,9 @@ class KickMemberView(discord.ui.View):
 
     @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Кого отключить от комнаты?", min_values=1, max_values=1)
     async def select_member(self, interaction: discord.Interaction, select: discord.ui.UserSelect) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not interaction.guild:
-            await interaction.response.send_message("Действие доступно только на сервере.", ephemeral=True)
+            await interaction.followup.send("Действие доступно только на сервере.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(self.channel_id)
         row = await interaction.client.db.fetchone(  # type: ignore[attr-defined]
@@ -104,22 +105,22 @@ class KickMemberView(discord.ui.View):
             (interaction.guild.id, self.channel_id),
         )
         if not isinstance(channel, discord.VoiceChannel) or not row or row["owner_id"] != interaction.user.id:
-            await interaction.response.send_message("Комната уже недоступна.", ephemeral=True)
+            await interaction.followup.send("Комната уже недоступна.", ephemeral=True)
             return
         target = select.values[0]
         member = target if isinstance(target, discord.Member) else interaction.guild.get_member(target.id)
         if not member or member.id == self.owner_id or not member.voice or member.voice.channel != channel:
-            await interaction.response.send_message("Выберите другого участника, который сейчас находится в комнате.", ephemeral=True)
+            await interaction.followup.send("Выберите другого участника, который сейчас находится в комнате.", ephemeral=True)
             return
         try:
             await member.move_to(None, reason=f"Отключён владельцем комнаты {self.owner_id}")
         except discord.Forbidden:
-            await interaction.response.send_message("Боту не хватает права перемещать участников.", ephemeral=True)
+            await interaction.followup.send("Боту не хватает права перемещать участников.", ephemeral=True)
         except discord.HTTPException:
             log.exception("Could not disconnect member %s from voice %s", member.id, channel.id)
-            await interaction.response.send_message("Не удалось отключить участника.", ephemeral=True)
+            await interaction.followup.send("Не удалось отключить участника.", ephemeral=True)
         else:
-            await interaction.response.send_message(f"{member.mention} отключён от комнаты.", ephemeral=True)
+            await interaction.followup.send(f"{member.mention} отключён от комнаты.", ephemeral=True)
 
 
 class VoiceControlView(discord.ui.View):
@@ -133,10 +134,10 @@ class VoiceControlView(discord.ui.View):
 
     @discord.ui.button(label="Закрыть / Открыть", emoji="🔒", style=discord.ButtonStyle.secondary, custom_id="shelby:voice:toggle")
     async def toggle_access(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         channel = await self._owned(interaction)
         if not channel:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Временная комната не найдена.", ephemeral=True)
+            await interaction.followup.send("Комната не найдена или вы не её создатель.", ephemeral=True)
             return
         overwrite = channel.overwrites_for(interaction.guild.default_role)  # type: ignore[union-attr]
         locked = overwrite.connect is not False
@@ -147,31 +148,35 @@ class VoiceControlView(discord.ui.View):
                 reason=f"Доступ изменён владельцем {interaction.user.id}",  # type: ignore[union-attr]
             )
         except discord.Forbidden:
-            await interaction.response.send_message("Боту не хватает прав изменить доступ к комнате.", ephemeral=True)
+            await interaction.followup.send("Боту не хватает прав изменить доступ к комнате.", ephemeral=True)
         except discord.HTTPException:
             log.exception("Could not toggle voice access for channel %s", channel.id)
-            await interaction.response.send_message("Не удалось изменить доступ к комнате.", ephemeral=True)
+            await interaction.followup.send("Не удалось изменить доступ к комнате.", ephemeral=True)
         else:
-            await interaction.response.send_message("Комната закрыта." if locked else "Комната открыта.", ephemeral=True)
+            await interaction.followup.send("Комната закрыта." if locked else "Комната открыта.", ephemeral=True)
 
     @discord.ui.button(label="Лимит", emoji="👥", style=discord.ButtonStyle.primary, custom_id="shelby:voice:limit")
     async def change_limit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        channel = await self._owned(interaction)
-        if channel:
+        guild = interaction.guild
+        channel = guild.get_channel(interaction.channel_id) if guild else None
+        if isinstance(channel, discord.VoiceChannel):
+            # Opening a modal is the interaction's initial response; ownership
+            # and DB state are revalidated when the submitted form is handled.
             await interaction.response.send_modal(VoiceLimitModal(channel.id, interaction.user.id, channel.user_limit))
-        elif not interaction.response.is_done():
+        else:
             await interaction.response.send_message("Временная комната не найдена.", ephemeral=True)
 
     @discord.ui.button(label="Кикнуть", emoji="👢", style=discord.ButtonStyle.danger, custom_id="shelby:voice:kick")
     async def kick_member(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         channel = await self._owned(interaction)
         if channel:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Выберите участника для отключения от комнаты.",
                 view=KickMemberView(channel.id, interaction.user.id), ephemeral=True,
             )
-        elif not interaction.response.is_done():
-            await interaction.response.send_message("Временная комната не найдена.", ephemeral=True)
+        else:
+            await interaction.followup.send("Комната не найдена или вы не её создатель.", ephemeral=True)
 
 
 class VoiceCog(commands.Cog):

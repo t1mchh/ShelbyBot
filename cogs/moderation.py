@@ -54,11 +54,7 @@ class KickWarningButton(discord.ui.DynamicItem[discord.ui.Button], template=KICK
             return
 
         staff_role_id = await interaction.client.db.get_setting(guild.id, "staff_role_id")  # type: ignore[attr-defined]
-        if (
-            not isinstance(interaction.user, discord.Member)
-            or not staff_role_id
-            or not any(role.id == staff_role_id for role in interaction.user.roles)
-        ):
+        if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_role_id or 0):
             await interaction.followup.send("Кикнуть по этой кнопке может только старший состав.", ephemeral=True)
             return
 
@@ -101,9 +97,19 @@ class KickWarningButton(discord.ui.DynamicItem[discord.ui.Button], template=KICK
 
         if interaction.message:
             try:
-                await interaction.message.edit(view=None)
+                embed = interaction.message.embeds[0] if interaction.message.embeds else shelby_embed(
+                    "Семейный выговор", color=COLOR_GOLD,
+                )
+                embed.add_field(
+                    name="Исключение подтверждено",
+                    value=f"{interaction.user.mention}\n{now_iso()}",
+                    inline=False,
+                )
+                await interaction.message.edit(embeds=[embed], view=None)
+            except discord.NotFound:
+                log.info("Warning log message was deleted after kicking member %s", member.id)
             except discord.HTTPException:
-                log.exception("Could not remove used kick button for member %s", member.id)
+                log.exception("Could not mark warning log after kicking member %s", member.id)
         await interaction.followup.send(f"{member.mention} исключён с сервера за 3/3 семейных выговоров.", ephemeral=True)
 
 
@@ -276,16 +282,14 @@ class ModerationCog(commands.Cog):
         member = guild.get_member(row["user_id"])
         count = 0
         role_synced = True
-        if member is None:
-            try:
-                member = await guild.fetch_member(row["user_id"])
-            except discord.NotFound:
-                member = None
-            except (discord.Forbidden, discord.HTTPException):
-                log.exception("Could not fetch member %s to synchronize warning roles", row["user_id"])
-                role_synced = False
         if member is not None:
             count, role_synced = await self._sync_warn_roles(guild, member)
+        else:
+            remaining = await self.bot.db.fetchone(  # type: ignore[attr-defined]
+                "SELECT COUNT(*) AS count FROM warnings WHERE guild_id=? AND user_id=?",
+                (guild.id, row["user_id"]),
+            )
+            count = int(remaining["count"]) if remaining else 0
         embed = shelby_embed("Семейный выговор снят", color=COLOR_GOLD)
         embed.add_field(name="Участник", value=f"<@{row['user_id']}> (`{row['user_id']}`)", inline=False)
         embed.add_field(name="Снял", value=interaction.user.mention, inline=True)

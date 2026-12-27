@@ -62,9 +62,15 @@ CREATE TABLE IF NOT EXISTS applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
-    thread_id INTEGER,
-    status TEXT NOT NULL CHECK(status IN ('creating','open','closed','failed')),
+    rp_name TEXT NOT NULL,
+    static_id TEXT NOT NULL,
+    rank_num INTEGER NOT NULL CHECK(rank_num BETWEEN 1 AND 9),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+    staff_message_id INTEGER,
+    reviewer_id INTEGER,
+    review_claim_id INTEGER,
+    rejection_reason TEXT,
     created_at TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_open_application_per_user
-    ON applications(guild_id,user_id) WHERE status IN ('creating','open');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pending_application_per_user
+    ON applications(guild_id,user_id) WHERE status='pending';

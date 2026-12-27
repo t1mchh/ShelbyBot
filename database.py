@@ -19,10 +19,68 @@ class Database:
         self.connection.row_factory = aiosqlite.Row
         await self.connection.execute("PRAGMA foreign_keys=ON")
         await self.connection.execute("PRAGMA journal_mode=WAL")
+        await self._migrate_applications()
         with open(schema_path, "r", encoding="utf-8") as schema_file:
             await self.connection.executescript(schema_file.read())
         await self._migrate_report_status()
         await self.connection.commit()
+
+    async def _migrate_applications(self) -> None:
+        """Preserve legacy channel applications as an archive before creating the new table."""
+        assert self.connection is not None
+        async with self.connection.execute("PRAGMA table_info(applications)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        if not columns or "rp_name" in columns:
+            return
+        await self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            await self.connection.execute("ALTER TABLE applications RENAME TO applications_legacy")
+            await self.connection.execute("DROP INDEX IF EXISTS uq_open_application_per_user")
+            await self.connection.commit()
+        except Exception:
+            await self.connection.rollback()
+            raise
+
+    async def create_role_application(
+        self, guild_id: int, user_id: int, rp_name: str, static_id: str, rank_num: int,
+    ) -> int | None:
+        assert self.connection is not None
+        try:
+            async with self.connection.execute(
+                "INSERT INTO applications(guild_id,user_id,rp_name,static_id,rank_num,status,created_at) "
+                "VALUES(?,?,?,?,?,'pending',?)",
+                (guild_id, user_id, rp_name, static_id, rank_num, now_iso()),
+            ) as cursor:
+                await self.connection.commit()
+                return cursor.lastrowid
+        except aiosqlite.IntegrityError:
+            await self.connection.rollback()
+            return None
+
+    async def claim_application_review(self, application_id: int, guild_id: int, reviewer_id: int) -> bool:
+        assert self.connection is not None
+        async with self.connection.execute(
+            "UPDATE applications SET review_claim_id=? WHERE id=? AND guild_id=? "
+            "AND status='pending' AND review_claim_id IS NULL",
+            (reviewer_id, application_id, guild_id),
+        ) as cursor:
+            await self.connection.commit()
+            return cursor.rowcount == 1
+
+    async def finish_application_review(
+        self, application_id: int, guild_id: int, reviewer_id: int, status: str, reason: str | None = None,
+    ) -> None:
+        await self.execute(
+            "UPDATE applications SET status=?,reviewer_id=?,rejection_reason=?,review_claim_id=NULL "
+            "WHERE id=? AND guild_id=? AND status='pending' AND review_claim_id=?",
+            (status, reviewer_id, reason, application_id, guild_id, reviewer_id),
+        )
+
+    async def release_application_review(self, application_id: int, guild_id: int, reviewer_id: int) -> None:
+        await self.execute(
+            "UPDATE applications SET review_claim_id=NULL WHERE id=? AND guild_id=? AND review_claim_id=?",
+            (application_id, guild_id, reviewer_id),
+        )
 
     async def _migrate_report_status(self) -> None:
         """Expand old open/paid CHECK constraints without losing report rows."""

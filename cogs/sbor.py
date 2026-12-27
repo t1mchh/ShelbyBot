@@ -63,12 +63,13 @@ class SborButton(discord.ui.DynamicItem[discord.ui.Button], template=SBOR_TEMPLA
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot = interaction.client
+        # Acknowledge as a component update; the public message itself is then refreshed below.
+        await interaction.response.defer()
         event = await bot.db.fetchone("SELECT active FROM sbor_events WHERE id=?", (self.event_id,))  # type: ignore[attr-defined]
         if not event or not event["active"]:
-            await interaction.response.send_message("Этот сбор уже закрыт.", ephemeral=True)
+            await interaction.followup.send("Этот сбор уже закрыт.", ephemeral=True)
             return
         await bot.db.set_sbor_response(self.event_id, interaction.user.id, self.answer)  # type: ignore[attr-defined]
-        await interaction.response.defer()
         if interaction.message:
             try:
                 await interaction.message.edit(embed=await render_sbor(bot, self.event_id), view=SborView(self.event_id))
@@ -126,12 +127,13 @@ class SborCog(commands.Cog):
         event: app_commands.Choice[str],
         event_time: str,
     ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         staff_id = await self.bot.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None
         if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
-            await interaction.response.send_message("Команда доступна старшему составу и администраторам.", ephemeral=True)
+            await interaction.followup.send("Команда доступна старшему составу и администраторам.", ephemeral=True)
             return
         if not interaction.guild:
-            await interaction.response.send_message("Канал сборов не настроен.", ephemeral=True)
+            await interaction.followup.send("Канал сборов не настроен.", ephemeral=True)
             return
         channel_id = await self.bot.db.get_setting(interaction.guild.id, "sbor_channel_id")
         channel = interaction.guild.get_channel(channel_id) if channel_id else None
@@ -143,7 +145,7 @@ class SborCog(commands.Cog):
                 url = await self._publish_sbor(interaction, selected, role, event.value, str(event_time))
                 return f"Сбор опубликован: {url}"
 
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Канал сборов не настроен или больше не существует. Выберите текстовый канал либо создайте новый.",
                 view=ChannelSetupView(
                     setting_key="sbor_channel_id", channel_name="семейные-сборы",
@@ -156,13 +158,13 @@ class SborCog(commands.Cog):
             url = await self._publish_sbor(interaction, channel, role, event.value, str(event_time))
         except discord.Forbidden:
             log.warning("Missing send/embed permission in sbor channel %s", channel.id)
-            await interaction.response.send_message("У бота нет прав для публикации сбора.", ephemeral=True)
+            await interaction.followup.send("У бота нет прав для публикации сбора.", ephemeral=True)
             return
         except discord.HTTPException:
             log.exception("Failed to publish family event %s", event.value)
-            await interaction.response.send_message("Не удалось опубликовать сбор.", ephemeral=True)
+            await interaction.followup.send("Не удалось опубликовать сбор.", ephemeral=True)
             return
-        await interaction.response.send_message(f"Сбор опубликован: {url}", ephemeral=True)
+        await interaction.followup.send(f"Сбор опубликован: {url}", ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

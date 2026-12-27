@@ -114,16 +114,17 @@ class ReportActionButton(discord.ui.DynamicItem[discord.ui.Button], template=REP
         return cls(int(match["id"]), match["action"], item=item)  # type: ignore[arg-type]
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        # Defer the component update because success edits the public report message.
+        await interaction.response.defer()
         staff_id = await interaction.client.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
         if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
-            await interaction.response.send_message("Доступно только старшему составу и администраторам.", ephemeral=True)
+            await interaction.followup.send("Доступно только старшему составу и администраторам.", ephemeral=True)
             return
         status = "approved" if self.action == "approve" else "rejected"
         won = await interaction.client.db.resolve_report(self.report_id, status, interaction.user.id)  # type: ignore[attr-defined]
         if not won:
-            await interaction.response.send_message("Отчёт уже обработан или не найден.", ephemeral=True)
+            await interaction.followup.send("Отчёт уже обработан или не найден.", ephemeral=True)
             return
-        await interaction.response.defer()
         if interaction.message and interaction.message.embeds:
             embed = interaction.message.embeds[0]
             embed.color = COLOR_GOLD if status == "approved" else COLOR_GRAPHITE
@@ -162,14 +163,15 @@ class LegacyPaidButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGAC
         return cls(int(match["id"]), item=item)  # type: ignore[arg-type]
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        # Defer the component update because success edits the public report message.
+        await interaction.response.defer()
         staff_id = await interaction.client.db.get_setting(interaction.guild.id, "staff_role_id") if interaction.guild else None  # type: ignore[attr-defined]
         if not isinstance(interaction.user, discord.Member) or not is_staff(interaction.user, staff_id or 0):
-            await interaction.response.send_message("Доступно только старшему составу и администраторам.", ephemeral=True)
+            await interaction.followup.send("Доступно только старшему составу и администраторам.", ephemeral=True)
             return
         if not await interaction.client.db.resolve_report(self.report_id, "paid", interaction.user.id):  # type: ignore[attr-defined]
-            await interaction.response.send_message("Отчёт уже обработан или не найден.", ephemeral=True)
+            await interaction.followup.send("Отчёт уже обработан или не найден.", ephemeral=True)
             return
-        await interaction.response.defer()
         if interaction.message and interaction.message.embeds:
             embed = interaction.message.embeds[0]
             embed.color = COLOR_GOLD
