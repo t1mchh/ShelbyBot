@@ -209,7 +209,7 @@ class ModerationCog(commands.Cog):
             return
         try:
             messages = await interaction.channel.purge(
-                limit=amount, check=(lambda m: m.author.id == user.id) if user else None,
+                limit=amount, check=lambda message: user is None or message.author.id == user.id,
                 reason=f"Очистка по запросу {interaction.user.id}",
             )
         except discord.Forbidden:
