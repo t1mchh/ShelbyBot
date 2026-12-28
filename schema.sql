@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     value INTEGER NOT NULL,
     PRIMARY KEY (guild_id, key)
 );
+CREATE TABLE IF NOT EXISTS guild_text_settings (
+    guild_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (guild_id, key)
+);
 
 CREATE TABLE IF NOT EXISTS sbor_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

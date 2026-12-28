@@ -118,8 +118,8 @@ class ReminderTextModal(discord.ui.Modal, title="Текст автонапоми
         new_title = str(self.title_input.value).strip()
         new_body = str(self.body_input.value).strip()
         db = interaction.client.db  # type: ignore[attr-defined]
-        await db.set_setting(interaction.guild.id, "reminder_title_tpl", new_title)
-        await db.set_setting(interaction.guild.id, "reminder_body_tpl", new_body)
+        await db.set_text_setting(interaction.guild.id, "reminder_title_tpl", new_title)
+        await db.set_text_setting(interaction.guild.id, "reminder_body_tpl", new_body)
 
         preview_title = format_reminder_text(
             new_title, DEFAULT_REMINDER_TITLE, event="Захват завода РП-тикетов", time="20:55", minutes=5
@@ -219,8 +219,8 @@ class RemindersCog(commands.Cog):
             await interaction.response.send_message("Команда доступна только администраторам.", ephemeral=True)
             return
         db = self.bot.db  # type: ignore[attr-defined]
-        current_title = await db.get_setting(guild.id, "reminder_title_tpl") or DEFAULT_REMINDER_TITLE
-        current_body = await db.get_setting(guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY
+        current_title = await db.get_text_setting(guild.id, "reminder_title_tpl") or DEFAULT_REMINDER_TITLE
+        current_body = await db.get_text_setting(guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY
         await interaction.response.send_modal(ReminderTextModal(str(current_title), str(current_body)))
 
     # --- Кастомные МП (хранятся в БД, без правки кода) ---
@@ -340,8 +340,8 @@ class RemindersCog(commands.Cog):
                 role = guild.get_role(role_id) if role_id else None
                 lead = settings.get("reminder_minutes_before", DEFAULT_MINUTES_BEFORE)
                 repeat = settings.get("reminder_repeat_minutes", DEFAULT_REPEAT_MINUTES)
-                title_tpl = str(settings.get("reminder_title_tpl") or DEFAULT_REMINDER_TITLE)
-                body_tpl = str(settings.get("reminder_body_tpl") or DEFAULT_REMINDER_BODY)
+                title_tpl = await self.bot.db.get_text_setting(guild.id, "reminder_title_tpl") or DEFAULT_REMINDER_TITLE  # type: ignore[attr-defined]
+                body_tpl = await self.bot.db.get_text_setting(guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY  # type: ignore[attr-defined]
                 await self._send_due(guild, channel, role, now, lead, repeat, title_tpl, body_tpl)
             except Exception:
                 log.exception("Could not send family reminder in guild %s", guild.id)

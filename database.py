@@ -23,7 +23,20 @@ class Database:
         with open(schema_path, "r", encoding="utf-8") as schema_file:
             await self.connection.executescript(schema_file.read())
         await self._migrate_report_status()
+        await self._migrate_text_settings()
         await self.connection.commit()
+
+    async def _migrate_text_settings(self) -> None:
+        """Move legacy reminder templates without losing customized text."""
+        assert self.connection is not None
+        await self.connection.execute(
+            """INSERT OR IGNORE INTO guild_text_settings(guild_id,key,value)
+               SELECT guild_id,key,CAST(value AS TEXT) FROM guild_settings
+               WHERE key IN ('reminder_title_tpl','reminder_body_tpl')"""
+        )
+        await self.connection.execute(
+            "DELETE FROM guild_settings WHERE key IN ('reminder_title_tpl','reminder_body_tpl')"
+        )
 
     async def _migrate_applications(self) -> None:
         """Preserve legacy channel applications as an archive before creating the new table."""
@@ -153,6 +166,17 @@ class Database:
     async def get_all_settings(self, guild_id: int) -> dict[str, int]:
         rows = await self.fetchall("SELECT key,value FROM guild_settings WHERE guild_id=?", (guild_id,))
         return {str(row["key"]): int(row["value"]) for row in rows}
+
+    async def get_text_setting(self, guild_id: int, key: str) -> str | None:
+        row = await self.fetchone("SELECT value FROM guild_text_settings WHERE guild_id=? AND key=?", (guild_id, key))
+        return str(row["value"]) if row else None
+
+    async def set_text_setting(self, guild_id: int, key: str, value: str) -> None:
+        await self.execute(
+            "INSERT INTO guild_text_settings(guild_id,key,value) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id,key) DO UPDATE SET value=excluded.value",
+            (guild_id, key, value),
+        )
 
     async def set_sbor_response(self, event_id: int, user_id: int, response: str) -> None:
         assert self.connection is not None

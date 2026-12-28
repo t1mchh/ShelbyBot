@@ -1,6 +1,7 @@
 """Bot bootstrap and extension registration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from cogs.moderation import KickWarningButton
 from cogs.reports import LegacyPaidButton, ReportActionButton, ReportPanelView
 from cogs.sbor import SborButton
 from database import Database
+from service_logs import DiscordErrorHandler, ensure_admin_channels
 
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("shelby.http")
@@ -23,6 +25,7 @@ EXTENSIONS = (
     "cogs.sbor",
     "cogs.reminders",
     "cogs.buyers",
+    "cogs.diagnostics",
     "cogs.reports",
     "cogs.admin",
     "cogs.apply",
@@ -45,6 +48,21 @@ class ShelbyBot(commands.Bot):
         self.tree.on_error = self._on_app_command_error
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
         self._web_runner: web.AppRunner | None = None
+        self._error_handler = DiscordErrorHandler()
+        self._log_task: asyncio.Task | None = None
+        self._admin_setup_lock = asyncio.Lock()
+
+    async def on_ready(self) -> None:
+        async with self._admin_setup_lock:
+            for guild in self.guilds:
+                try:
+                    channel = await ensure_admin_channels(guild, self.db)
+                    if channel:
+                        self._error_handler.channels[guild.id] = channel.id
+                except discord.HTTPException:
+                    logger.exception("Could not configure administration channels in guild %s", guild.id)
+                except Exception:
+                    logger.exception("Administration channel setup failed in guild %s", guild.id)
 
     async def _on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError,
@@ -101,6 +119,9 @@ class ShelbyBot(commands.Bot):
     async def setup_hook(self) -> None:
         await self._start_health_server()
         await self.db.open(str(ROOT / "schema.sql"))
+        self._error_handler.loop = asyncio.get_running_loop()
+        logging.getLogger().addHandler(self._error_handler)
+        self._log_task = asyncio.create_task(self._error_handler.deliver(self), name="discord-error-delivery")
         for extension in EXTENSIONS:
             await self.load_extension(extension)
         await self.db.execute("UPDATE applications SET review_claim_id=NULL WHERE status='pending'")
@@ -116,6 +137,13 @@ class ShelbyBot(commands.Bot):
 
     async def close(self) -> None:
         try:
+            logging.getLogger().removeHandler(self._error_handler)
+            if self._log_task:
+                self._log_task.cancel()
+                try:
+                    await self._log_task
+                except asyncio.CancelledError:
+                    pass
             if self._web_runner is not None:
                 await self._web_runner.cleanup()
                 self._web_runner = None
