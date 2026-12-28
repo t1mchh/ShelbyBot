@@ -22,6 +22,7 @@ logger = logging.getLogger("shelby.bot")
 EXTENSIONS = (
     "cogs.sbor",
     "cogs.reminders",
+    "cogs.buyers",
     "cogs.reports",
     "cogs.admin",
     "cogs.apply",
@@ -37,9 +38,9 @@ class ShelbyBot(commands.Bot):
         if intents is None:
             intents = discord.Intents.none()
             intents.guilds = intents.members = intents.voice_states = True
-            intents.message_content = False
-        # This bot only uses slash commands and component interactions; an
-        # empty prefix disables prefix parsing and discord.py's intent warning.
+            intents.guild_messages = True
+            intents.message_content = True
+        # Prefix commands are disabled; the buyers subscription reads guild messages.
         super().__init__(command_prefix=(), help_command=None, intents=intents)
         self.tree.on_error = self._on_app_command_error
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
