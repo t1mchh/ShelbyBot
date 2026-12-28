@@ -18,6 +18,7 @@ _locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictio
 _HEADING = re.compile(r"Скупщик\s+(?:сырья\s*№\s*([123])|продуктов)", re.I)
 _PRICE = re.compile(r"^\s*[-–•*]\s*(.+?)\s*:\s*\$\s*(\d[\d\s]*)")
 _DATE = re.compile(r"\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2})(?:\s*[,|—-]?\s*\d{1,2}:\d{2}(?::\d{2})?)?|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+_MESSAGE_LINK = re.compile(r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)")
 _GROUPS = (
     ("Руда и ценное", ("руд", "медь", "желез", "золот", "сереб", "алмаз", "угол", "камень", "титан", "уран", "платин")),
     ("Топливо", ("топлив", "бензин", "дизел", "керосин", "нефт")),
@@ -29,6 +30,15 @@ _GROUPS = (
 class Prices:
     raw: dict[int, dict[str, int]] = field(default_factory=dict)
     products: dict[str, int] = field(default_factory=dict)
+
+
+def message_text(message: discord.Message) -> str:
+    return "\n".join([message.content] + [
+        part for embed in message.embeds for part in
+        [embed.title or "", embed.description or "", *[
+            f"{item.name}\n{item.value}" for item in embed.fields
+        ]]
+    ])
 
 
 def parse_prices(text: str) -> Prices | None:
@@ -124,28 +134,74 @@ class BuyersCog(commands.Cog):
             _locks[guild_id] = lock
         return lock
 
+    @app_commands.command(name="buyers_refresh", description="Повторно обработать пропущенный анонс скупщиков")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(link="Ссылка на сообщение, если нужно выбрать вручную")
+    async def buyers_refresh(self, interaction: discord.Interaction, link: str | None = None) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        if not guild:
+            return
+        settings = await self.bot.db.get_all_settings(guild.id)  # type: ignore[attr-defined]
+        source_id = settings.get("buyers_source_channel_id")
+        if not source_id:
+            await interaction.followup.send("Сначала настройте /buyers_setup.", ephemeral=True)
+            return
+        match = _MESSAGE_LINK.fullmatch(link.strip().rstrip("/")) if link else None
+        if link and (not match or int(match[1]) != guild.id):
+            await interaction.followup.send("Укажите ссылку на сообщение этого сервера.", ephemeral=True)
+            return
+        if match and int(match[2]) != source_id:
+            await interaction.followup.send("Сообщение должно быть в настроенном канале источника.", ephemeral=True)
+            return
+        channel = guild.get_channel(source_id)
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.followup.send("Канал источника недоступен.", ephemeral=True)
+            return
+        try:
+            if match:
+                message = await channel.fetch_message(int(match[3]))
+            else:
+                message = None
+                async for candidate in channel.history(limit=100):
+                    if parse_prices(message_text(candidate)):
+                        message = candidate
+                        break
+                if message is None:
+                    await interaction.followup.send("В последних 100 сообщениях анонс не найден. Укажите ссылку.", ephemeral=True)
+                    return
+            result = await self.publish(message)
+        except discord.HTTPException:
+            log.exception("Manual buyers refresh failed in guild %s", guild.id)
+            await interaction.followup.send("Не удалось прочитать или опубликовать сообщение. Проверьте права бота.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            "Карточка цен обновлена." if result else "В сообщении не найден корректный анонс цен.",
+            ephemeral=True,
+        )
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
+        await self.publish(message)
+
+    async def publish(self, message: discord.Message) -> bool:
         if not message.guild:
-            return
+            return False
         # Subscription webhooks are intentionally accepted.
-        text = "\n".join([message.content] + [
-            part for embed in message.embeds for part in
-            [embed.title or "", embed.description or "", *[
-                f"{item.name}\n{item.value}" for item in embed.fields
-            ]]
-        ])
+        text = message_text(message)
         prices = parse_prices(text)
         if prices is None:
-            return
+            return False
         async with self._lock(message.guild.id):
             settings = await self.bot.db.get_all_settings(message.guild.id)  # type: ignore[attr-defined]
             if message.channel.id != settings.get("buyers_source_channel_id"):
-                return
+                return False
             target = message.guild.get_channel(settings.get("buyers_target_channel_id", 0))
             if not isinstance(target, discord.TextChannel):
                 log.warning("Buyers target missing for guild %s", message.guild.id)
-                return
+                return False
             title = next((line.strip(" *`#")[:180] for line in text.splitlines()
                           if "изменение цен у скупщиков" in line.casefold()), "Изменение цен у скупщиков")
             dates = [match.group(0) for match in _DATE.finditer(text)]
@@ -166,13 +222,15 @@ class BuyersCog(commands.Cog):
                     try:
                         previous = target.get_partial_message(last_id)
                         await previous.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-                        return
+                        return True
                     except discord.NotFound:
                         pass
                 sent = await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                 await self.bot.db.set_setting(message.guild.id, "buyers_last_message_id", sent.id)  # type: ignore[attr-defined]
+                return True
             except discord.HTTPException:
                 log.exception("Could not publish buyers prices in guild %s", message.guild.id)
+                raise
 
 
 async def setup(bot: commands.Bot) -> None:

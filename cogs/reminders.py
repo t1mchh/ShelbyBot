@@ -210,6 +210,47 @@ class RemindersCog(commands.Cog):
         )
         await interaction.followup.send(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
+    @app_commands.command(name="reminder_send", description="Вручную отправить семейное напоминание")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def reminder_send(
+        self, interaction: discord.Interaction, event: app_commands.Range[str, 1, 100],
+        time: str,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not interaction.guild or not CLOCK_RE.fullmatch(time):
+            await interaction.followup.send("Укажите время в формате ЧЧ:ММ.", ephemeral=True)
+            return
+        db = self.bot.db  # type: ignore[attr-defined]
+        settings = await db.get_all_settings(interaction.guild.id)
+        channel_id = settings.get("reminder_channel_id", settings.get("sbor_channel_id"))
+        channel = interaction.guild.get_channel(channel_id) if channel_id else None
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.followup.send("Настройте канал через /reminder_setup.", ephemeral=True)
+            return
+        role_id = settings.get("reminder_role_id", settings.get("staff_role_id"))
+        role = interaction.guild.get_role(role_id) if role_id else None
+        title_tpl = await db.get_text_setting(interaction.guild.id, "reminder_title_tpl") or DEFAULT_REMINDER_TITLE
+        body_tpl = await db.get_text_setting(interaction.guild.id, "reminder_body_tpl") or DEFAULT_REMINDER_BODY
+        now = datetime.now(MSK)
+        hour, minute = map(int, time.split(":"))
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target < now:
+            target += timedelta(days=1)
+        minutes = max(0, int((target - now).total_seconds() // 60 + 0.999))
+        title = format_reminder_text(title_tpl, DEFAULT_REMINDER_TITLE, event=event, time=time, minutes=minutes)
+        body = format_reminder_text(body_tpl, DEFAULT_REMINDER_BODY, event=event, time=time, minutes=minutes)
+        try:
+            await channel.send(content=role.mention if role else None,
+                               embed=shelby_embed(title, body, color=COLOR_GOLD),
+                               allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False))
+        except discord.HTTPException:
+            log.exception("Manual reminder failed in guild %s", interaction.guild.id)
+            await interaction.followup.send("Не удалось отправить напоминание.", ephemeral=True)
+        else:
+            await interaction.followup.send("Напоминание отправлено.", ephemeral=True)
+
     @app_commands.command(name="reminder_text", description="Изменить заголовок и текст автонапоминаний")
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
