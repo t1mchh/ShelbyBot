@@ -1,6 +1,7 @@
 """SQLite persistence and forward-compatible schema migration."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import aiosqlite
@@ -12,13 +13,15 @@ class Database:
     def __init__(self, path: str):
         self.path = path
         self.connection: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def open(self, schema_path: str) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.connection = await aiosqlite.connect(self.path)
+        self.connection = await aiosqlite.connect(self.path, isolation_level=None, timeout=15)
         self.connection.row_factory = aiosqlite.Row
         await self.connection.execute("PRAGMA foreign_keys=ON")
         await self.connection.execute("PRAGMA journal_mode=WAL")
+        await self.connection.execute("PRAGMA busy_timeout=15000")
         await self._migrate_applications()
         with open(schema_path, "r", encoding="utf-8") as schema_file:
             await self.connection.executescript(schema_file.read())
@@ -59,26 +62,22 @@ class Database:
     ) -> int | None:
         assert self.connection is not None
         try:
-            async with self.connection.execute(
+            async with self._write_lock, self.connection.execute(
                 "INSERT INTO applications(guild_id,user_id,rp_name,static_id,rank_num,status,created_at) "
                 "VALUES(?,?,?,?,?,'pending',?)",
                 (guild_id, user_id, rp_name, static_id, rank_num, now_iso()),
             ) as cursor:
-                await self.connection.commit()
                 return cursor.lastrowid
         except aiosqlite.IntegrityError:
-            await self.connection.rollback()
             return None
 
     async def claim_application_review(self, application_id: int, guild_id: int, reviewer_id: int) -> bool:
         assert self.connection is not None
-        async with self.connection.execute(
+        return await self.execute_changed(
             "UPDATE applications SET review_claim_id=? WHERE id=? AND guild_id=? "
             "AND status='pending' AND review_claim_id IS NULL",
             (reviewer_id, application_id, guild_id),
-        ) as cursor:
-            await self.connection.commit()
-            return cursor.rowcount == 1
+        ) == 1
 
     async def finish_application_review(
         self, application_id: int, guild_id: int, reviewer_id: int, status: str, reason: str | None = None,
@@ -105,6 +104,16 @@ class Database:
             columns = {column["name"] for column in await cursor.fetchall()}
         if not row or ("'rejected'" in sql and "'approved'" in sql and {"reviewed_by", "reviewed_at"} <= columns):
             return
+        await self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            await self._rebuild_reports()
+            await self.connection.commit()
+        except BaseException:
+            await self.connection.rollback()
+            raise
+
+    async def _rebuild_reports(self) -> None:
+        assert self.connection is not None
         await self.connection.execute("DROP INDEX IF EXISTS idx_reports_status")
         await self.connection.execute("ALTER TABLE reports RENAME TO reports_legacy")
         await self.connection.execute("""CREATE TABLE reports (
@@ -128,9 +137,55 @@ class Database:
 
     async def execute(self, query: str, params: tuple = ()) -> int:
         assert self.connection is not None
-        async with self.connection.execute(query, params) as cursor:
-            await self.connection.commit()
-            return cursor.lastrowid or 0
+        async with self._write_lock:
+            async with self.connection.execute(query, params) as cursor:
+                return cursor.lastrowid or 0
+
+    async def execute_changed(self, query: str, params: tuple = ()) -> int:
+        assert self.connection is not None
+        async with self._write_lock:
+            async with self.connection.execute(query, params) as cursor:
+                return cursor.rowcount
+
+    async def execute_many(self, query: str, params: list[tuple]) -> None:
+        assert self.connection is not None
+        async with self._write_lock:
+            async with self.connection.executemany(query, params):
+                pass
+
+    async def replace_channel_id(self, guild_id: int, old_id: int, new_id: int) -> None:
+        """Move channel references together, without changing role IDs or other guilds."""
+        assert self.connection is not None
+        keys = ("sbor_channel_id", "reports_channel_id", "apply_channel_id", "apply_review_channel_id",
+                "mod_log_channel_id", "welcome_channel_id", "voice_trigger_channel_id",
+                "reminder_channel_id", "buyers_source_channel_id", "buyers_target_channel_id",
+                "weekly_channel_id", "error_log_channel_id")
+        async with self._write_lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in keys)
+                await self.connection.execute(
+                    f"UPDATE guild_settings SET value=? WHERE guild_id=? AND value=? AND key IN ({placeholders})",
+                    (new_id, guild_id, old_id, *keys),
+                )
+                await self.connection.execute(
+                    "UPDATE reminder_cards SET channel_id=? WHERE guild_id=? AND channel_id=?",
+                    (new_id, guild_id, old_id),
+                )
+                await self.connection.execute(
+                    "UPDATE sbor_events SET channel_id=? WHERE guild_id=? AND channel_id=?",
+                    (new_id, guild_id, old_id),
+                )
+                # The cloned channel has no previous buyers card.
+                await self.connection.execute(
+                    "UPDATE guild_settings SET value=0 WHERE guild_id=? AND key='buyers_last_message_id' "
+                    "AND EXISTS (SELECT 1 FROM guild_settings WHERE guild_id=? AND key='buyers_target_channel_id' AND value=?)",
+                    (guild_id, guild_id, new_id),
+                )
+                await self.connection.commit()
+            except BaseException:
+                await self.connection.rollback()
+                raise
 
     async def fetchone(self, query: str, params: tuple = ()) -> aiosqlite.Row | None:
         assert self.connection is not None
@@ -145,12 +200,10 @@ class Database:
     async def clear_warnings(self, guild_id: int, user_id: int) -> int:
         """Atomically clear one member's warnings and return the removed count."""
         assert self.connection is not None
-        async with self.connection.execute(
+        return await self.execute_changed(
             "DELETE FROM warnings WHERE guild_id=? AND user_id=?",
             (guild_id, user_id),
-        ) as cursor:
-            await self.connection.commit()
-            return cursor.rowcount
+        )
 
     async def get_setting(self, guild_id: int, key: str) -> int | None:
         row = await self.fetchone("SELECT value FROM guild_settings WHERE guild_id=? AND key=?", (guild_id, key))
@@ -179,39 +232,24 @@ class Database:
         )
 
     async def set_sbor_response(self, event_id: int, user_id: int, response: str) -> None:
-        assert self.connection is not None
-        await self.connection.execute("""INSERT INTO sbor_responses(event_id,user_id,response,updated_at)
+        await self.execute("""INSERT INTO sbor_responses(event_id,user_id,response,updated_at)
             VALUES(?,?,?,?) ON CONFLICT(event_id,user_id)
             DO UPDATE SET response=excluded.response,updated_at=excluded.updated_at""",
             (event_id, user_id, response, now_iso()))
-        await self.connection.commit()
 
     async def resolve_report(self, report_id: int, status: str, staff_id: int) -> bool:
         """Atomically transition one open report; concurrent clicks cannot win twice."""
-        assert self.connection is not None
         reviewed_at = now_iso()
-        async with self.connection.execute(
+        return await self.execute_changed(
             """UPDATE reports SET status=?,reviewed_by=?,reviewed_at=?,
             paid_by=CASE WHEN ?='paid' THEN ? ELSE paid_by END,
             paid_at=CASE WHEN ?='paid' THEN ? ELSE paid_at END
             WHERE id=? AND status='open'""",
             (status, staff_id, reviewed_at, status, staff_id, status, reviewed_at, report_id),
-        ) as cursor:
-            await self.connection.commit()
-            return cursor.rowcount == 1
+        ) == 1
 
     async def claim_application(self, guild_id: int, user_id: int) -> int | None:
-        assert self.connection is not None
-        try:
-            async with self.connection.execute(
-                "INSERT INTO applications(guild_id,user_id,status,created_at) VALUES(?,?,'creating',?)",
-                (guild_id, user_id, now_iso()),
-            ) as cursor:
-                await self.connection.commit()
-                return cursor.lastrowid
-        except aiosqlite.IntegrityError:
-            await self.connection.rollback()
-            return None
+        raise RuntimeError("Legacy channel applications are no longer supported")
 
     async def finish_application(self, application_id: int, thread_id: int | None, status: str) -> None:
         await self.execute("UPDATE applications SET thread_id=?,status=? WHERE id=?", (thread_id, status, application_id))

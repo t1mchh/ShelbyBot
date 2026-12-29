@@ -67,6 +67,21 @@ class SystemCog(commands.Cog):
         self.bot = bot
         self.db_path = ROOT / "data" / "shelby.sqlite3"
 
+    async def audit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if not guild:
+            return
+        channel_id = await self.bot.db.get_setting(guild.id, "mod_log_channel_id")
+        channel = guild.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, discord.TextChannel):
+            try:
+                await channel.send(
+                    f"🛠️ Владелец <@{interaction.user.id}> вызвал /{interaction.command.name if interaction.command else 'system'}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                log.exception("Could not audit system command in guild %s", guild.id, extra={"guild_id": guild.id})
+
     @app_commands.command(name="bot_status", description="Статус процесса ShelbyBot")
     @app_commands.check(owner_check)
     async def process_status(self, interaction: discord.Interaction) -> None:
@@ -136,6 +151,7 @@ class SystemCog(commands.Cog):
     @app_commands.check(owner_check)
     async def db_backup(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+        await self.audit(interaction)
         try:
             data = await asyncio.to_thread(backup_database, self.db_path)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -151,6 +167,7 @@ class SystemCog(commands.Cog):
     @app_commands.check(owner_check)
     async def restart_service(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
+        await self.audit(interaction)
         if platform.system() != "Linux":
             await interaction.followup.send("Локальный запуск / не systemd.", ephemeral=True)
             return

@@ -143,7 +143,13 @@ class ReportActionButton(discord.ui.DynamicItem[discord.ui.Button], template=REP
                 outcome = "принят" if status == "approved" else "отклонён"
                 await author.send(embed=shelby_embed(f"Отчёт №{self.report_id} {outcome}", color=COLOR_GOLD if status == "approved" else COLOR_GRAPHITE))
             except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                log.info("Could not DM report author for report %s", self.report_id)
+                log.warning("Could not DM report author for report %s", self.report_id)
+                if interaction.message:
+                    try:
+                        await interaction.message.reply("ЛС автора недоступны. Решение указано в карточке.",
+                                                        allowed_mentions=discord.AllowedMentions.none())
+                    except discord.HTTPException:
+                        log.exception("Could not record DM failure for report %s", self.report_id)
 
 
 class LegacyPaidButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGACY_PAID_TEMPLATE):
@@ -186,7 +192,13 @@ class LegacyPaidButton(discord.ui.DynamicItem[discord.ui.Button], template=LEGAC
                 author = interaction.client.get_user(row["author_id"]) or await interaction.client.fetch_user(row["author_id"])
                 await author.send(embed=shelby_embed(f"Отчёт №{self.report_id} выплачен", color=COLOR_GOLD))
             except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                log.info("Could not DM report author for paid report %s", self.report_id)
+                log.warning("Could not DM report author for paid report %s", self.report_id)
+                if interaction.message:
+                    try:
+                        await interaction.message.reply("ЛС автора недоступны. Выплата указана в карточке.",
+                                                        allowed_mentions=discord.AllowedMentions.none())
+                    except discord.HTTPException:
+                        log.exception("Could not record DM failure for report %s", self.report_id)
 
 
 class ReportDecisionView(discord.ui.View):

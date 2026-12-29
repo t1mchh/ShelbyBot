@@ -1,5 +1,13 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS voice_activity_minutes (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    minute INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, minute)
+);
+CREATE INDEX IF NOT EXISTS idx_voice_activity_period ON voice_activity_minutes(guild_id, minute);
+
 CREATE TABLE IF NOT EXISTS reminder_cards (
     guild_id INTEGER NOT NULL,
     occurrence TEXT NOT NULL,

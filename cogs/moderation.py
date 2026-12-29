@@ -148,31 +148,32 @@ class NukeConfirmView(discord.ui.View):
         if not isinstance(channel, discord.TextChannel) or interaction.channel_id != channel.id:
             await interaction.followup.send("Канал больше недоступен.", ephemeral=True)
             return
-        log_id = await self.cog.bot.db.get_setting(guild.id, "mod_log_channel_id")  # type: ignore[attr-defined]
-        if log_id == channel.id:
-            await interaction.followup.send("Нельзя пересоздать канал аудита. Сначала измените настройку.", ephemeral=True)
+        settings = await self.cog.bot.db.get_all_settings(guild.id)  # type: ignore[attr-defined]
+        protected = {"mod_log_channel_id", "error_log_channel_id", "reports_channel_id",
+                     "apply_review_channel_id", "weekly_channel_id", "buyers_target_channel_id",
+                     "buyers_source_channel_id", "sbor_channel_id", "reminder_channel_id"}
+        if any(settings.get(key) == channel.id for key in protected):
+            await interaction.followup.send(
+                "Это служебный канал с карточками или журналами. Сначала перенастройте его через команды настройки.",
+                ephemeral=True,
+            )
             return
         replacement = None
         try:
             replacement = await channel.clone(reason=f"Очистка по запросу {self.actor_id}")
             await replacement.edit(position=channel.position, reason="Восстановление позиции канала")
+            await self.cog.bot.db.replace_channel_id(guild.id, channel.id, replacement.id)  # type: ignore[attr-defined]
             await channel.delete(reason=f"Очистка по запросу {self.actor_id}")
-        except discord.HTTPException:
+        except Exception:
             log.exception("Could not replace channel %s", channel.id)
             if replacement:
                 try:
+                    await self.cog.bot.db.replace_channel_id(guild.id, replacement.id, channel.id)  # type: ignore[attr-defined]
                     await replacement.delete(reason="Отмена незавершённой очистки")
-                except discord.HTTPException:
+                except Exception:
                     log.exception("Could not remove replacement channel %s", replacement.id)
             await interaction.followup.send("Очистка не завершена. Проверьте права бота.", ephemeral=True)
             return
-        # Preserve configured destinations when Discord assigns a new channel ID.
-        await self.cog.bot.db.execute(  # type: ignore[attr-defined]
-            "UPDATE guild_settings SET value=? WHERE guild_id=? AND value=? "
-            "AND key IN ('sbor_channel_id','reports_channel_id','apply_channel_id',"
-            "'apply_review_channel_id','welcome_channel_id')",
-            (replacement.id, guild.id, channel.id),
-        )
         try:
             await replacement.send("Канал очищен старшим составом.")
         except discord.HTTPException:

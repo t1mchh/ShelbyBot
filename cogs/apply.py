@@ -153,7 +153,13 @@ async def notify_user(interaction: discord.Interaction, user_id: int, message: s
         user = interaction.client.get_user(user_id) or await interaction.client.fetch_user(user_id)
         await user.send(message)
     except discord.HTTPException:
-        log.info("Could not notify applicant %s", user_id)
+        log.warning("Could not notify applicant %s by DM", user_id)
+        if interaction.message:
+            try:
+                await interaction.message.reply("ЛС закрыты или недоступны. Уведомление сохранено в карточке заявки.",
+                                                allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                log.exception("Could not record DM failure for application")
 
 
 class DecisionButton(discord.ui.DynamicItem[discord.ui.Button],

@@ -15,6 +15,21 @@ log = logging.getLogger("shelby.activity")
 MSK = timezone(timedelta(hours=3), "MSK")
 
 
+def voice_eligible(member) -> bool:
+    voice = member.voice
+    return bool(not member.bot and voice and not (
+        voice.self_deaf or voice.deaf or voice.self_mute or voice.mute or voice.suppress
+    ))
+
+
+def voice_channel_eligible(channel, guild, private_ids: set[int]) -> bool:
+    if guild.afk_channel and channel.id == guild.afk_channel.id:
+        return False
+    if channel.id in private_ids:
+        return not channel.user_limit and channel.overwrites_for(guild.default_role).connect is not False
+    return True
+
+
 async def staff_allowed(bot, interaction: discord.Interaction) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
@@ -50,12 +65,10 @@ class OutcomeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shelby
         if not row:
             await interaction.followup.send("Результат уже записан или мероприятие недоступно.", ephemeral=True)
             return
-        async with db.connection.execute(
+        changed = await db.execute_changed(
             "UPDATE reminder_cards SET status=?,resolved_by=?,resolved_at=? WHERE guild_id=? AND message_id=? AND status='started'",
             (self.result, interaction.user.id, now_iso(), interaction.guild.id, self.card_id),
-        ) as cursor:
-            changed = cursor.rowcount == 1
-        await db.connection.commit()
+        ) == 1
         if not changed:
             await interaction.followup.send("Результат уже записан.", ephemeral=True)
             return
@@ -80,14 +93,10 @@ def outcome_view(message_id: int) -> discord.ui.View:
 
 async def activity_rows(db, guild_id: int, since: str, until: str):
     return await db.fetchall(
-        """SELECT r.user_id, COUNT(*) AS total,
-           SUM(CASE WHEN r.response='yes' THEN 1 ELSE 0 END) AS attending
-           FROM sbor_responses r JOIN sbor_events e ON e.id=r.event_id
-           WHERE e.guild_id=? AND r.updated_at>=? AND r.updated_at<? GROUP BY r.user_id
-           UNION ALL
-           SELECT author_id, COUNT(*), COUNT(*) FROM reports
-           WHERE guild_id=? AND created_at>=? AND created_at<? GROUP BY author_id""",
-        (guild_id, since, until, guild_id, since, until),
+        """SELECT author_id AS user_id, COUNT(*) AS total, COUNT(*) AS attending FROM reports
+           WHERE guild_id=? AND status IN ('approved','paid')
+           AND reviewed_at>=? AND reviewed_at<? GROUP BY author_id""",
+        (guild_id, since, until),
     )
 
 
@@ -95,9 +104,52 @@ class ActivityCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.weekly.start()
+        self.voice_tracker.start()
 
     def cog_unload(self):
         self.weekly.cancel()
+        self.voice_tracker.cancel()
+
+    @tasks.loop(seconds=60)
+    async def voice_tracker(self) -> None:
+        minute = int(datetime.now(timezone.utc).timestamp()) // 60
+        for guild in self.bot.guilds:
+            if guild.unavailable:
+                continue
+            entries = []
+            try:
+                private_rows = await self.bot.db.fetchall(
+                    "SELECT channel_id FROM temporary_voice_channels WHERE guild_id=?", (guild.id,)
+                )
+                private_ids = {row["channel_id"] for row in private_rows}
+                for channel in guild.voice_channels + guild.stage_channels:
+                    if not voice_channel_eligible(channel, guild, private_ids):
+                        continue
+                    eligible = [m for m in channel.members if voice_eligible(m)]
+                    if len(eligible) >= 2:
+                        entries.extend((guild.id, m.id, minute) for m in eligible)
+                db = self.bot.db
+                if entries:
+                    await db.execute_many(
+                        "INSERT OR IGNORE INTO voice_activity_minutes(guild_id,user_id,minute) VALUES(?,?,?)",
+                        entries,
+                    )
+                await db.execute("DELETE FROM voice_activity_minutes WHERE guild_id=? AND minute<?",
+                                 (guild.id, minute - 60*24*90))
+            except Exception:
+                log.exception("Voice activity tracking failed for guild %s", guild.id)
+
+    @voice_tracker.before_loop
+    async def before_voice_tracker(self):
+        await self.bot.wait_until_ready()
+
+    async def voice_minutes(self, guild_id: int, since: datetime, until: datetime) -> dict[int, int]:
+        rows = await self.bot.db.fetchall(
+            """SELECT user_id,COUNT(*) AS minutes FROM voice_activity_minutes
+               WHERE guild_id=? AND minute>=? AND minute<? GROUP BY user_id""",
+            (guild_id, int(since.timestamp())//60, int(until.timestamp())//60),
+        )
+        return {r["user_id"]: r["minutes"] for r in rows}
 
     async def _summary(self, guild: discord.Guild, since: datetime, until: datetime | None = None) -> discord.Embed:
         db = self.bot.db
@@ -107,7 +159,19 @@ class ActivityCog(commands.Cog):
         counts: dict[int, int] = {}
         for row in rows:
             counts[row["user_id"]] = counts.get(row["user_id"], 0) + row["attending"]
-        top = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:15]
+        voice = await self.voice_minutes(guild.id, since, until)
+        # One point per completed 30 voice minutes, capped at 6 per day.
+        daily = await db.fetchall(
+            """SELECT user_id, (minute+180)/1440 AS day, COUNT(*) AS minutes FROM voice_activity_minutes
+               WHERE guild_id=? AND minute>=? AND minute<? GROUP BY user_id, (minute+180)/1440""",
+            (guild.id, int(since.timestamp())//60, int(until.timestamp())//60),
+        )
+        voice_points: dict[int, int] = {}
+        for row in daily:
+            uid = row["user_id"]
+            voice_points[uid] = voice_points.get(uid, 0) + min(6, row["minutes"] // 30)
+        ids = counts.keys() | voice.keys()
+        ranked = sorted(ids, key=lambda uid: (-(counts.get(uid, 0) + voice_points.get(uid, 0)), -voice.get(uid, 0), uid))[:15]
         outcomes = await db.fetchone(
             """SELECT SUM(status='won') AS won,SUM(status='lost') AS lost FROM reminder_cards
                WHERE guild_id=? AND starts_at>=? AND starts_at<?""",
@@ -117,7 +181,11 @@ class ActivityCog(commands.Cog):
             "📊 Актив семьи",
             f"С {since.astimezone(MSK):%d.%m.%Y %H:%M} МСК\n"
             f"Побед: {outcomes['won'] or 0} · Не взяли: {outcomes['lost'] or 0}\n\n"
-            + ("\n".join(f"{i}. <@{uid}> — {n}" for i, (uid, n) in enumerate(top, 1)) or "Активности пока нет."),
+            + ("\n".join(
+                f"{i}. <@{uid}> — **{counts.get(uid, 0) + voice_points.get(uid, 0)}** балл. · "
+                f"войс {voice.get(uid, 0)//60}ч {voice.get(uid, 0)%60}м · одобренные отчёты {counts.get(uid, 0)}"
+                for i, uid in enumerate(ranked, 1)
+            ) or "Активности пока нет."),
             color=COLOR_GOLD,
         )
 
@@ -142,6 +210,8 @@ class ActivityCog(commands.Cog):
         now = datetime.now(timezone.utc)
         rows = await activity_rows(self.bot.db, guild.id, (now-timedelta(days=days)).isoformat(), now.isoformat())
         active = {r["user_id"] for r in rows if r["attending"] > 0}
+        voice = await self.voice_minutes(guild.id, now-timedelta(days=days), now)
+        active.update(uid for uid, minutes in voice.items() if minutes >= 30)
         members = [m for m in guild.members if not m.bot and m.joined_at and
                    m.joined_at < datetime.now(timezone.utc)-timedelta(days=days) and
                    any(r.id in RANK_ROLE_IDS.values() for r in m.roles) and m.id not in active]

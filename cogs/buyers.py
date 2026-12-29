@@ -46,11 +46,15 @@ def parse_prices(text: str) -> Prices | None:
         return None
     result = Prices()
     section: int | None = None
+    seen_sections: set[int] = set()
     for line in text.splitlines():
         clean = line.replace("**", "").replace("`", "").strip()
         heading = _HEADING.search(clean)
         if heading:
             section = int(heading.group(1)) if heading.group(1) else 0
+            if section in seen_sections:
+                return None
+            seen_sections.add(section)
             if section:
                 result.raw.setdefault(section, {})
             continue
@@ -58,8 +62,15 @@ def parse_prices(text: str) -> Prices | None:
         if match and section is not None:
             name = match.group(1).strip()
             price = int(re.sub(r"\s", "", match.group(2)))
-            (result.raw[section] if section else result.products)[name] = price
-    return result if any(result.raw.values()) or result.products else None
+            items = result.raw[section] if section else result.products
+            if name in items:
+                return None
+            items[name] = price
+        elif section is not None and "$" in clean:
+            return None
+    if set(result.raw) != {1, 2, 3} or not all(result.raw.values()) or not result.products:
+        return None
+    return result
 
 
 def category(name: str) -> str:
@@ -191,12 +202,15 @@ class BuyersCog(commands.Cog):
             return False
         # Subscription webhooks are intentionally accepted.
         text = message_text(message)
-        prices = parse_prices(text)
-        if prices is None:
-            return False
         async with self._lock(message.guild.id):
             settings = await self.bot.db.get_all_settings(message.guild.id)  # type: ignore[attr-defined]
             if message.channel.id != settings.get("buyers_source_channel_id"):
+                return False
+            prices = parse_prices(text)
+            if prices is None:
+                if "изменение цен у скупщиков" in text.casefold():
+                    log.error("Malformed buyers announcement in guild %s: %r", message.guild.id,
+                              text[:500], extra={"guild_id": message.guild.id})
                 return False
             target = message.guild.get_channel(settings.get("buyers_target_channel_id", 0))
             if not isinstance(target, discord.TextChannel):
