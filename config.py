@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 # Existing Shelby Family Discord roles, keyed by rank number.
+SHELBY_ROLE_ID = 1582826302329720914
 RANK_ROLE_IDS: dict[int, int] = {
     1: 1580262964550963223,
     2: 1580262964550963224,

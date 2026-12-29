@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.admin import RANKS
-from config import RANK_ROLE_IDS
+from config import RANK_ROLE_IDS, SHELBY_ROLE_ID
 from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
 
 log = logging.getLogger("shelby.apply")
@@ -212,6 +212,12 @@ class DecisionButton(discord.ui.DynamicItem[discord.ui.Button],
             role = (guild.get_role(role_id) if role_id else
                     discord.utils.get(guild.roles, name=f"[{row['rank_num']}] {rank_name}") if rank_name else None)
             bot_member = guild.me
+            family_role = guild.get_role(SHELBY_ROLE_ID)
+            if (not family_role or not bot_member or family_role >= bot_member.top_role
+                    or family_role.managed or family_role.is_default()):
+                await db.release_application_review(self.application_id, guild.id, interaction.user.id)
+                await interaction.followup.send("Роль Shelby не найдена или недоступна боту.", ephemeral=True)
+                return
             actor = interaction.user
             if (not role or not bot_member or not role < bot_member.top_role
                     or not isinstance(actor, discord.Member)
@@ -231,6 +237,8 @@ class DecisionButton(discord.ui.DynamicItem[discord.ui.Button],
             roles = [r for r in member.roles if r not in old_roles]
             if role not in roles:
                 roles.append(role)
+            if family_role not in roles:
+                roles.append(family_role)
             await member.edit(roles=roles, reason=f"Одобрение заявки {self.application_id} пользователем {actor.id}")
             warning = ""
             try:
