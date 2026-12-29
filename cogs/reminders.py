@@ -24,16 +24,6 @@ DEFAULT_REMINDER_BODY = (
     "Подтягивайтесь без опозданий — работаем слаженно!"
 )
 
-DAILY = (
-    ("Война за ресурсы", ("00:00", "02:00", "05:00", "07:00", "09:00", "13:15", "14:05", "17:15")),
-    ("Захват литейного завода", ("14:55",)),
-    ("Оставленные компоненты", ("16:05",)),
-    ("Захват завода РП-тикетов", ("16:35", "20:55")),
-    ("Ограбление оружейного завода", ("18:05", "19:45")),
-    ("Теневая лаборатория", ("18:45",)),
-    ("Захват бизнеса", ("22:30",)),
-)
-
 DAY_MAP = {
     "пн": 0, "пон": 0, "mon": 0, "0": 0,
     "вт": 1, "вто": 1, "tue": 1, "1": 1,
@@ -70,22 +60,6 @@ def format_days(days_str: str) -> str:
     nums = [int(x) for x in days_str.split(",") if x.isdigit()]
     return ", ".join(DAY_NAMES[n] for n in nums if 0 <= n <= 6)
 
-
-def events_for(day: datetime) -> list[tuple[str, str, str]]:
-    events = [(name, clock, "") for name, times in DAILY for clock in times]
-    if day.weekday() in (0, 2, 5):
-        events.append(("Ограбление банка", "21:55", "Регистрация с 21:25 до 21:55."))
-    else:
-        events.append(("Захват авианосца", "21:55", ""))
-    return events
-
-
-def event_note(name: str, clock: str, day: datetime) -> str:
-    if name != "Война за ресурсы":
-        return ""
-    if clock in ("13:15", "14:05", "17:15") and day.weekday() in (0, 2, 4, 6):
-        return "Рейтинговая ВЗР · победа приносит 30 очков."
-    return "Без рейтинга."
 
 
 def format_reminder_text(template: str, fallback: str, *, event: str, time: str, minutes: int) -> str:
@@ -416,27 +390,10 @@ class RemindersCog(commands.Cog):
         db = self.bot.db  # type: ignore[attr-defined]
         for day_offset in range(3):
             day = now + timedelta(days=day_offset)
-            overrides = await self.bot.db.fetchall(
-                "SELECT * FROM event_overrides WHERE guild_id=?", (guild.id,)
-            )
-            mapping = {r["event_key"]: r for r in overrides}
-            base = []
-            used = set()
-            for name, clock, note in events_for(day):
-                key = f"{name}@{clock}" if f"{name}@{clock}" in mapping else name
-                row = mapping.get(key)
-                if row:
-                    used.add(key)
-                    if row["enabled"] and (not row["days"] or str(day.weekday()) in row["days"].split(",")):
-                        base.append((row["name"], row["clock"], row["note"]))
-                else:
-                    base.append((name, clock, note))
-            for key, row in mapping.items():
-                if key not in used and key not in {n for n, _ in DAILY} | {"Ограбление банка", "Захват авианосца"} and "@" not in key and row["enabled"] and (
-                    not row["days"] or str(day.weekday()) in row["days"].split(",")
-                ):
-                    base.append((row["name"], row["clock"], row["note"]))
-            all_events = base + await self._custom_events_for(guild.id, day)
+            rows = await db.fetchall("SELECT * FROM event_overrides WHERE guild_id=? AND enabled=1", (guild.id,))
+            all_events = [(r["name"], r["clock"], r["note"]) for r in rows
+                          if not r["days"] or str(day.weekday()) in r["days"].split(",")]
+            all_events += await self._custom_events_for(guild.id, day)
             for name, clock, note in all_events:
                 hour, minute = map(int, clock.split(":"))
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -452,7 +409,7 @@ class RemindersCog(commands.Cog):
                 if row and row["status"] == "started":
                     continue
                 minutes = max(0, int((start - now).total_seconds() // 60 + 0.999))
-                extra = note or event_note(name, clock, day)
+                extra = note
                 title = format_reminder_text(title_tpl, DEFAULT_REMINDER_TITLE, event=name, time=clock, minutes=minutes)
                 body = format_reminder_text(body_tpl, DEFAULT_REMINDER_BODY, event=name, time=clock, minutes=minutes)
                 if extra:

@@ -14,13 +14,6 @@ from utils import (
 )
 
 log = logging.getLogger("shelby.sbor")
-EVENTS = (
-    "Битва за причал", "Война за Ресурсы (ВЗР)", "Захват литейного завода",
-    "Захват завода РП тикетов", "Захват оружейного завода", "Захват Кайо-Перико",
-    "Битва семей / Бизнес", "Захват виноградников", "Оставленные компоненты",
-    "Захват авианосца", "Битва за рейтинг", "Семейный рейд / Караван",
-    "Ограбление (Магазин / Банк / Нарко)", "Контроль штата / Общий сбор",
-)
 SBOR_TEMPLATE = r"shelby:sbor:(?P<id>\d+):(?P<ans>yes|no)"
 
 
@@ -119,12 +112,11 @@ class SborCog(commands.Cog):
     @app_commands.command(name="sbor", description="Опубликовать объявление о семейном сборе")
     @app_commands.rename(role="роль", event="событие", event_time="время")
     @app_commands.describe(role="Роль, которую нужно оповестить", event="Семейное событие", event_time="Время проведения")
-    @app_commands.choices(event=[app_commands.Choice(name=value, value=value) for value in EVENTS])
     async def sbor(
         self,
         interaction: discord.Interaction,
         role: discord.Role,
-        event: app_commands.Choice[str],
+        event: app_commands.Range[str, 1, 100],
         event_time: str,
     ) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -142,7 +134,7 @@ class SborCog(commands.Cog):
             overwrites = visible_channel_overwrites(interaction.guild, bot_member=interaction.guild.me, staff_role=staff_role)
 
             async def continue_setup(_component: discord.Interaction, selected: discord.TextChannel) -> str:
-                url = await self._publish_sbor(interaction, selected, role, event.value, str(event_time))
+                url = await self._publish_sbor(interaction, selected, role, event, str(event_time))
                 return f"Сбор опубликован: {url}"
 
             await interaction.followup.send(
@@ -155,13 +147,13 @@ class SborCog(commands.Cog):
             )
             return
         try:
-            url = await self._publish_sbor(interaction, channel, role, event.value, str(event_time))
+            url = await self._publish_sbor(interaction, channel, role, event, str(event_time))
         except discord.Forbidden:
             log.warning("Missing send/embed permission in sbor channel %s", channel.id)
             await interaction.followup.send("У бота нет прав для публикации сбора.", ephemeral=True)
             return
         except discord.HTTPException:
-            log.exception("Failed to publish family event %s", event.value)
+            log.exception("Failed to publish family event %s", event)
             await interaction.followup.send("Не удалось опубликовать сбор.", ephemeral=True)
             return
         await interaction.followup.send(f"Сбор опубликован: {url}", ephemeral=True)
