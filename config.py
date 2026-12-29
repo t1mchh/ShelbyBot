@@ -17,6 +17,7 @@ RANK_ROLE_IDS: dict[int, int] = {
 }
 
 CHANNEL_SETTINGS = {
+    "discipline_channel_id": "Канал дисциплины",
     "workoff_channel_id": "Канал отработок",
     "sbor_channel_id": "Канал семейных сборов",
     "reports_channel_id": "Канал отчётов",
@@ -28,6 +29,8 @@ CHANNEL_SETTINGS = {
     "temp_voice_category_id": "Категория временных войсов",
 }
 ROLE_SETTINGS = {
+    "leader_role_id": "Роль главы",
+    "deputy_role_id": "Роль заместителя",
     "staff_role_id": "Роль старшего состава",
     "starter_role_id": "Стартовая роль",
 }

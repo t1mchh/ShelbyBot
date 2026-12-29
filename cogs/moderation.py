@@ -1,6 +1,9 @@
 """Family warning records, role tiers, and three-strike kick review."""
 from __future__ import annotations
 
+from discipline import create_warning_thread, due_date, warning_text, WarningThreadView
+from datetime import datetime, timedelta, timezone
+
 import asyncio
 import logging
 import re
@@ -338,7 +341,9 @@ class ModerationCog(commands.Cog):
 
     @app_commands.command(name="warn", description="Выдать семейный выговор участнику")
     @app_commands.rename(member="участник", reason="причина")
-    async def warn(self, interaction: discord.Interaction, member: discord.Member, reason: str) -> None:
+    async def warn(self, interaction: discord.Interaction, member: discord.Member, reason: str,
+                   workoff_condition: app_commands.Range[str, 1, 500],
+                   workoff_days: app_commands.Range[int, 1, 90] = 7) -> None:
         if not interaction.guild:
             await interaction.response.send_message("Команда доступна только на сервере.", ephemeral=True)
             return
@@ -361,6 +366,9 @@ class ModerationCog(commands.Cog):
             "INSERT INTO warnings(guild_id,user_id,moderator_id,reason,created_at) VALUES(?,?,?,?,?)",
             (guild.id, member.id, interaction.user.id, reason[:1000], now_iso()),
         )
+        due = (datetime.now(timezone.utc) + timedelta(days=workoff_days)).isoformat()
+        await self.bot.db.execute("UPDATE warnings SET workoff_condition=?,workoff_due_at=? WHERE id=?",
+                                  (workoff_condition, due, warning_id))
         count, role_synced = await self._sync_warn_roles(guild, member)
         embed = shelby_embed("Семейный выговор", color=COLOR_GOLD)
         embed.add_field(name="Участник", value=f"{member.mention} (`{member.id}`)", inline=False)
@@ -370,9 +378,29 @@ class ModerationCog(commands.Cog):
         embed.add_field(name="Причина", value=reason[:1000], inline=False)
         view = KickWarningView(guild.id, member.id) if count >= 3 else None
         await self._write_log(guild, embed, view=view)
+        settings = await self.bot.db.get_all_settings(guild.id)
+        channel = guild.get_channel(settings.get("discipline_channel_id", 0))
+        thread = None
+        if isinstance(channel, discord.TextChannel):
+            thread = await create_warning_thread(channel, member, warning_id)
+        if thread:
+            mentions = " ".join(f"<@&{settings[key]}>" for key in ("leader_role_id", "deputy_role_id") if settings.get(key))
+            try:
+                message = await thread.send(
+                    warning_text(warning_id, member, interaction.user, count, reason[:1000], workoff_condition,
+                                 workoff_days, due_date(workoff_days), mentions),
+                    allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+                    view=WarningThreadView(warning_id),
+                )
+                await self.bot.db.execute("UPDATE warnings SET thread_id=?,thread_message_id=? WHERE id=?",
+                                          (thread.id, message.id, warning_id))
+            except discord.HTTPException:
+                log.exception("Could not publish warning thread", extra={"guild_id": guild.id})
+                thread = None
         result = f"Участнику {member.mention} выдан выговор №{warning_id}. Активно: **{count}**."
         if not role_synced:
             result += " Роль не удалось синхронизировать — проверьте право Manage Roles и иерархию ролей бота."
+        result += f" Ветка: {thread.mention}." if thread else " Выговор записан, но ветка не создана. Проверьте настройку и права бота."
         await interaction.followup.send(result, ephemeral=True)
 
     @app_commands.command(name="warns", description="Показать семейные выговоры участника")

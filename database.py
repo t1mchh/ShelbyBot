@@ -26,8 +26,18 @@ class Database:
         with open(schema_path, "r", encoding="utf-8") as schema_file:
             await self.connection.executescript(schema_file.read())
         await self._migrate_report_status()
+        await self._migrate_warning_threads()
         await self._migrate_text_settings()
         await self.connection.commit()
+
+    async def _migrate_warning_threads(self) -> None:
+        assert self.connection is not None
+        async with self.connection.execute("PRAGMA table_info(warnings)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        for name, kind in (("workoff_condition", "TEXT"), ("workoff_due_at", "TEXT"),
+                           ("thread_id", "INTEGER"), ("thread_message_id", "INTEGER")):
+            if name not in columns:
+                await self.connection.execute(f"ALTER TABLE warnings ADD COLUMN {name} {kind}")
 
     async def _migrate_text_settings(self) -> None:
         """Move legacy reminder templates without losing customized text."""
