@@ -160,42 +160,57 @@ class AccessSelect(discord.ui.Select):
 
 
 class DeleteEventView(PanelView):
-    def __init__(self, bot, actor_id, guild_id, entries, page=0):
+    def __init__(self, bot, actor_id, guild_id, entries, page=0, selected=None):
         super().__init__(bot, actor_id, guild_id)
         self.entries, self.page = entries, page
+        self.selected = set(selected or ())
         if entries:
-            select = discord.ui.Select(placeholder="Выберите мероприятие", options=[
-                discord.SelectOption(label=label[:100], value=str(i))
+            select = discord.ui.Select(placeholder="Отметьте мероприятия", min_values=0,
+                max_values=min(25, len(entries) - page * 25), options=[
+                discord.SelectOption(label=label[:100], value=str(i), default=i in self.selected)
                 for i, (label, _, _) in enumerate(entries[page * 25:(page + 1) * 25], start=page * 25)
             ])
 
             async def choose(interaction):
-                entry = entries[int(select.values[0])]
-                confirm = PanelView(bot, actor_id, guild_id)
-                button = discord.ui.Button(label="Подтвердить удаление", style=discord.ButtonStyle.danger)
-
-                async def remove(component):
-                    await component.response.defer()
-                    label, kind, key = entry
-                    if kind == "custom":
-                        changed = await bot.db.execute_changed(
-                            "DELETE FROM custom_events WHERE guild_id=? AND id=?", (guild_id, key))
-                    else:
-                        await bot.db.execute(
-                            """INSERT INTO event_overrides(guild_id,event_key,name,clock,enabled) VALUES(?,?,?,?,0)
-                               ON CONFLICT(guild_id,event_key) DO UPDATE SET enabled=0""",
-                            (guild_id, key, key.split("@")[0], key.split("@")[-1] if "@" in key else "21:55"))
-                        changed = True
-                    await component.edit_original_response(
-                        content=f"Удалено: {label}" if changed else "Мероприятие уже удалено.", embed=None, view=None)
-
-                button.callback = remove
-                confirm.add_item(button)
-                await interaction.response.edit_message(content=f"Удалить **{label_safe(entry[0])}** из расписания?",
-                                                        embed=None, view=confirm)
+                self.selected.difference_update(range(page * 25, min(len(entries), (page + 1) * 25)))
+                self.selected.update(map(int, select.values))
+                await interaction.response.edit_message(
+                    content=f"Выбрано: {len(self.selected)}. Можно перейти на другую страницу или подтвердить.",
+                    view=DeleteEventView(bot, actor_id, guild_id, entries, page, self.selected))
 
             select.callback = choose
             self.add_item(select)
+            button = discord.ui.Button(label="Удалить выбранные", style=discord.ButtonStyle.danger,
+                                       disabled=not self.selected)
+
+            async def confirm_selection(interaction):
+                confirm = PanelView(bot, actor_id, guild_id)
+                approve = discord.ui.Button(label="Подтвердить удаление", style=discord.ButtonStyle.danger)
+
+                async def remove(component):
+                    await component.response.defer()
+                    count = 0
+                    for index in sorted(self.selected):
+                        label, kind, key = entries[index]
+                        if kind == "custom":
+                            count += bool(await bot.db.execute_changed(
+                                "DELETE FROM custom_events WHERE guild_id=? AND id=?", (guild_id, key)))
+                        else:
+                            await bot.db.execute(
+                                """INSERT INTO event_overrides(guild_id,event_key,name,clock,enabled) VALUES(?,?,?,?,0)
+                                   ON CONFLICT(guild_id,event_key) DO UPDATE SET enabled=0""",
+                                (guild_id, key, key.split("@")[0], key.split("@")[-1] if "@" in key else "21:55"))
+                            count += 1
+                    await component.edit_original_response(content=f"Удалено мероприятий: {count}.", embed=None, view=None)
+
+                approve.callback = remove
+                confirm.add_item(approve)
+                names = "\n".join(label_safe(entries[i][0]) for i in sorted(self.selected))
+                await interaction.response.edit_message(content="Удалить выбранные мероприятия?\n" + names[:1800],
+                                                        embed=None, view=confirm)
+
+            button.callback = confirm_selection
+            self.add_item(button)
         if page > 0:
             self.add_page_button("Назад", page - 1)
         if (page + 1) * 25 < len(entries):
@@ -206,7 +221,7 @@ class DeleteEventView(PanelView):
 
         async def change(interaction):
             await interaction.response.edit_message(content="Выберите мероприятие для удаления.",
-                view=DeleteEventView(self.bot, self.actor_id, self.guild_id, self.entries, page))
+                view=DeleteEventView(self.bot, self.actor_id, self.guild_id, self.entries, page, self.selected))
 
         button.callback = change
         self.add_item(button)
