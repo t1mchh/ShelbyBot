@@ -159,6 +159,63 @@ class AccessSelect(discord.ui.Select):
             view=view)
 
 
+class DeleteEventView(PanelView):
+    def __init__(self, bot, actor_id, guild_id, entries, page=0):
+        super().__init__(bot, actor_id, guild_id)
+        self.entries, self.page = entries, page
+        if entries:
+            select = discord.ui.Select(placeholder="Выберите мероприятие", options=[
+                discord.SelectOption(label=label[:100], value=str(i))
+                for i, (label, _, _) in enumerate(entries[page * 25:(page + 1) * 25], start=page * 25)
+            ])
+
+            async def choose(interaction):
+                entry = entries[int(select.values[0])]
+                confirm = PanelView(bot, actor_id, guild_id)
+                button = discord.ui.Button(label="Подтвердить удаление", style=discord.ButtonStyle.danger)
+
+                async def remove(component):
+                    await component.response.defer()
+                    label, kind, key = entry
+                    if kind == "custom":
+                        changed = await bot.db.execute_changed(
+                            "DELETE FROM custom_events WHERE guild_id=? AND id=?", (guild_id, key))
+                    else:
+                        await bot.db.execute(
+                            """INSERT INTO event_overrides(guild_id,event_key,name,clock,enabled) VALUES(?,?,?,?,0)
+                               ON CONFLICT(guild_id,event_key) DO UPDATE SET enabled=0""",
+                            (guild_id, key, key.split("@")[0], key.split("@")[-1] if "@" in key else "21:55"))
+                        changed = True
+                    await component.edit_original_response(
+                        content=f"Удалено: {label}" if changed else "Мероприятие уже удалено.", embed=None, view=None)
+
+                button.callback = remove
+                confirm.add_item(button)
+                await interaction.response.edit_message(content=f"Удалить **{label_safe(entry[0])}** из расписания?",
+                                                        embed=None, view=confirm)
+
+            select.callback = choose
+            self.add_item(select)
+        if page > 0:
+            self.add_page_button("Назад", page - 1)
+        if (page + 1) * 25 < len(entries):
+            self.add_page_button("Далее", page + 1)
+
+    def add_page_button(self, label, page):
+        button = discord.ui.Button(label=label)
+
+        async def change(interaction):
+            await interaction.response.edit_message(content="Выберите мероприятие для удаления.",
+                view=DeleteEventView(self.bot, self.actor_id, self.guild_id, self.entries, page))
+
+        button.callback = change
+        self.add_item(button)
+
+
+def label_safe(value: str) -> str:
+    return discord.utils.escape_markdown(value)
+
+
 class ControlPanel(PanelView):
     @discord.ui.button(label="Каналы и роли", emoji="⚙️", style=discord.ButtonStyle.primary)
     async def settings(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -186,6 +243,25 @@ class ControlPanel(PanelView):
         key_button = discord.ui.Button(label="Ключи для редактирования")
         key_button.callback = keys
         view.add_item(key_button)
+        async def delete(component):
+            await component.response.defer()
+            disabled = {r["event_key"] for r in rows if not r["enabled"]}
+            entries = [(f"{name} · {clock}", "builtin", f"{name}@{clock}")
+                       for name, times in DAILY for clock in times
+                       if f"{name}@{clock}" not in disabled and name not in disabled]
+            entries += [(name, "builtin", name) for name in ("Ограбление банка", "Захват авианосца")
+                        if name not in disabled]
+            entries += [(r["name"], "custom", r["id"]) for r in custom]
+            builtin_keys = {key for _, _, key in entries}
+            entries += [(r["name"], "override", r["event_key"]) for r in rows
+                        if r["enabled"] and r["event_key"] not in builtin_keys
+                        and r["event_key"] not in {n for n, _ in DAILY}]
+            await component.edit_original_response(content="Выберите мероприятие для удаления." if entries else
+                                                   "Мероприятий нет.", embed=None,
+                view=DeleteEventView(self.bot, self.actor_id, self.guild_id, entries) if entries else None)
+        delete_button = discord.ui.Button(label="Удалить мероприятие", emoji="🗑️", style=discord.ButtonStyle.danger)
+        delete_button.callback = delete
+        view.add_item(delete_button)
         await interaction.edit_original_response(content=None, embed=schedule_embed(rows, custom), view=view)
 
     @discord.ui.button(label="Доступ к командам", emoji="🔐", style=discord.ButtonStyle.primary)
