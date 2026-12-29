@@ -1,4 +1,13 @@
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS command_access (
+ guild_id INTEGER NOT NULL, command TEXT NOT NULL, role_id INTEGER NOT NULL,
+ PRIMARY KEY(guild_id,command,role_id)
+);
+CREATE TABLE IF NOT EXISTS event_overrides (
+ guild_id INTEGER NOT NULL, event_key TEXT NOT NULL, name TEXT NOT NULL, clock TEXT NOT NULL,
+ days TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(guild_id,event_key)
+);
 CREATE TABLE IF NOT EXISTS workoff_requests (
  id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
  description TEXT NOT NULL, proof_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'

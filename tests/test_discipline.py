@@ -21,6 +21,8 @@ class DisciplineTests(unittest.IsolatedAsyncioTestCase):
     async def test_forbidden(self):
         channel = MagicMock()
         channel.permissions_for.return_value.view_channel = False
+        channel.overwrites_for.return_value = discord.PermissionOverwrite()
+        channel.set_permissions = AsyncMock()
         response = SimpleNamespace(status=403, reason="Forbidden")
         channel.create_thread = AsyncMock(side_effect=discord.Forbidden(response, "missing permissions"))
         member = SimpleNamespace(display_name="Игрок", guild=SimpleNamespace(id=1, default_role=object()))

@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from utils import COLOR_GOLD, shelby_embed
+from utils import COLOR_GOLD, shelby_embed, offer_channel_setup
 
 log = logging.getLogger("shelby.buyers")
 _locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -157,8 +157,12 @@ class BuyersCog(commands.Cog):
             return
         settings = await self.bot.db.get_all_settings(guild.id)  # type: ignore[attr-defined]
         source_id = settings.get("buyers_source_channel_id")
-        if not source_id:
-            await interaction.followup.send("Сначала настройте /buyers_setup.", ephemeral=True)
+        if not source_id or not isinstance(guild.get_channel(source_id), discord.TextChannel):
+            await offer_channel_setup(interaction, "buyers_source_channel_id", "анонсы-скупщиков", staff_only=True)
+            return
+        target_id = settings.get("buyers_target_channel_id")
+        if not target_id or not isinstance(guild.get_channel(target_id), discord.TextChannel):
+            await offer_channel_setup(interaction, "buyers_target_channel_id", "цены-скупщиков", staff_only=False)
             return
         match = _MESSAGE_LINK.fullmatch(link.strip().rstrip("/")) if link else None
         if link and (not match or int(match[1]) != guild.id):

@@ -34,12 +34,31 @@ def warning_text(warning_id, member, issuer, count, reason, condition, days, due
     )
 
 
-async def create_warning_thread(channel, member, warning_id):
+async def grant_warning_access(channel, member, warning_id, staff_roles=()):
+    for target in (*staff_roles, member):
+        permissions = channel.overwrites_for(target)
+        if permissions.view_channel and permissions.read_message_history and permissions.send_messages_in_threads and (
+            target is member or permissions.manage_threads
+        ):
+            continue
+        permissions.view_channel = True
+        permissions.read_message_history = True
+        permissions.send_messages_in_threads = True
+        if target is not member:
+            permissions.manage_threads = True
+        await channel.set_permissions(target, overwrite=permissions,
+                                      reason=f"Доступ к веткам выговоров #{warning_id}")
+
+
+async def create_warning_thread(channel, member, warning_id, staff_roles=()):
     thread = None
     try:
         if channel.permissions_for(member.guild.default_role).view_channel:
             log.error("Discipline channel must be private", extra={"guild_id": member.guild.id})
             return None
+        # Threads inherit parent permissions. Membership alone does not grant
+        # View Channel or Read Message History on a private parent.
+        await grant_warning_access(channel, member, warning_id, staff_roles)
         thread = await channel.create_thread(
             name=thread_name(warning_id, member.display_name),
             type=discord.ChannelType.private_thread, invitable=False,

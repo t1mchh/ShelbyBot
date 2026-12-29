@@ -13,7 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from backups import create_backup, MSK
-from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
+from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed, offer_channel_setup
 
 log = logging.getLogger("shelby.records")
 
@@ -179,8 +179,11 @@ class FamilyRecords(commands.Cog):
         channel = guild.get_channel(channel_id) if channel_id else None
         warning = await self.bot.db.fetchone("SELECT id FROM warnings WHERE guild_id=? AND user_id=? ORDER BY id LIMIT 1",
                                              (guild.id, interaction.user.id))
-        if not warning or not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send("Нет активных выговоров или не настроен канал проверки.", ephemeral=True)
+        if not warning:
+            await interaction.followup.send("Нет активных выговоров.", ephemeral=True)
+            return
+        if not isinstance(channel, discord.TextChannel):
+            await offer_channel_setup(interaction, "workoff_channel_id", "проверка-отработок")
             return
         try:
             request_id = await self.bot.db.execute(

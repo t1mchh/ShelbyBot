@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.activity import outcome_view
-from utils import COLOR_GOLD, shelby_embed
+from utils import COLOR_GOLD, shelby_embed, offer_channel_setup
 
 log = logging.getLogger("shelby.reminders")
 MSK = timezone(timedelta(hours=3), "MSK")
@@ -228,7 +228,7 @@ class RemindersCog(commands.Cog):
         channel_id = settings.get("reminder_channel_id", settings.get("sbor_channel_id"))
         channel = interaction.guild.get_channel(channel_id) if channel_id else None
         if not isinstance(channel, discord.TextChannel):
-            await interaction.followup.send("Настройте канал через /reminder_setup.", ephemeral=True)
+            await offer_channel_setup(interaction, "reminder_channel_id", "семейные-напоминания", staff_only=False)
             return
         role_id = settings.get("reminder_role_id", settings.get("staff_role_id"))
         role = interaction.guild.get_role(role_id) if role_id else None
@@ -416,7 +416,27 @@ class RemindersCog(commands.Cog):
         db = self.bot.db  # type: ignore[attr-defined]
         for day_offset in range(3):
             day = now + timedelta(days=day_offset)
-            all_events = events_for(day) + await self._custom_events_for(guild.id, day)
+            overrides = await self.bot.db.fetchall(
+                "SELECT * FROM event_overrides WHERE guild_id=?", (guild.id,)
+            )
+            mapping = {r["event_key"]: r for r in overrides}
+            base = []
+            used = set()
+            for name, clock, note in events_for(day):
+                key = f"{name}@{clock}" if f"{name}@{clock}" in mapping else name
+                row = mapping.get(key)
+                if row:
+                    used.add(key)
+                    if row["enabled"] and (not row["days"] or str(day.weekday()) in row["days"].split(",")):
+                        base.append((row["name"], row["clock"], row["note"]))
+                else:
+                    base.append((name, clock, note))
+            for key, row in mapping.items():
+                if key not in used and key not in {n for n, _ in DAILY} | {"Ограбление банка", "Захват авианосца"} and "@" not in key and row["enabled"] and (
+                    not row["days"] or str(day.weekday()) in row["days"].split(",")
+                ):
+                    base.append((row["name"], row["clock"], row["note"]))
+            all_events = base + await self._custom_events_for(guild.id, day)
             for name, clock, note in all_events:
                 hour, minute = map(int, clock.split(":"))
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)

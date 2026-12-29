@@ -1,7 +1,7 @@
 """Family warning records, role tiers, and three-strike kick review."""
 from __future__ import annotations
 
-from discipline import create_warning_thread, due_date, warning_text, WarningThreadView
+from discipline import create_warning_thread, due_date, warning_text, WarningThreadView, grant_warning_access
 from datetime import datetime, timedelta, timezone
 
 import asyncio
@@ -194,6 +194,35 @@ class NukeConfirmView(discord.ui.View):
 
 
 class ModerationCog(commands.Cog):
+    @app_commands.command(name="discipline_repair", description="Восстановить доступ к ветке выговора")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def discipline_repair(self, interaction: discord.Interaction, warning_id: int) -> None:
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        row = await self.bot.db.fetchone("SELECT user_id,thread_id FROM warnings WHERE guild_id=? AND id=?",
+                                         (guild.id, warning_id))
+        if not row or not row["thread_id"]:
+            await interaction.followup.send("Ветка не найдена в базе.", ephemeral=True)
+            return
+        try:
+            thread = guild.get_thread(row["thread_id"]) or await guild.fetch_channel(row["thread_id"])
+            member = guild.get_member(row["user_id"]) or await guild.fetch_member(row["user_id"])
+            if not isinstance(thread, discord.Thread) or not thread.is_private() or not thread.parent:
+                await interaction.followup.send("Приватная ветка недоступна.", ephemeral=True)
+                return
+            settings = await self.bot.db.get_all_settings(guild.id)
+            staff_roles = [role for role in guild.roles if not role.is_default() and
+                           (role.id == settings.get("staff_role_id") or thread.parent.permissions_for(role).manage_threads)]
+            await grant_warning_access(thread.parent, member, warning_id, staff_roles)
+            await thread.add_user(member)
+        except discord.HTTPException:
+            log.exception("Could not repair warning thread %s", warning_id, extra={"guild_id": guild.id})
+            await interaction.followup.send("Не удалось восстановить доступ. Проверьте права бота и существование ветки.", ephemeral=True)
+            return
+        await interaction.followup.send("Доступ к ветке восстановлен.", ephemeral=True)
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._warn_role_lock = asyncio.Lock()
@@ -382,7 +411,11 @@ class ModerationCog(commands.Cog):
         channel = guild.get_channel(settings.get("discipline_channel_id", 0))
         thread = None
         if isinstance(channel, discord.TextChannel):
-            thread = await create_warning_thread(channel, member, warning_id)
+            staff_roles = [
+                role for role in guild.roles if not role.is_default() and
+                (role.id == settings.get("staff_role_id") or channel.permissions_for(role).manage_threads)
+            ]
+            thread = await create_warning_thread(channel, member, warning_id, staff_roles)
         if thread:
             mentions = " ".join(f"<@&{settings[key]}>" for key in ("leader_role_id", "deputy_role_id") if settings.get(key))
             try:

@@ -11,7 +11,7 @@ from discord.ext import commands
 
 from cogs.admin import RANKS
 from config import RANK_ROLE_IDS, SHELBY_ROLE_ID
-from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed
+from utils import COLOR_GOLD, is_staff, now_iso, shelby_embed, offer_channel_setup
 
 log = logging.getLogger("shelby.apply")
 
@@ -313,6 +313,10 @@ class ApplyCog(commands.Cog):
         if (not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator
                 or not isinstance(interaction.channel, discord.TextChannel)):
             await interaction.followup.send("Команда доступна администраторам в текстовом канале.", ephemeral=True)
+            return
+        review_id = await self.bot.db.get_setting(interaction.guild.id, "apply_review_channel_id")
+        if not isinstance(interaction.guild.get_channel(review_id) if review_id else None, discord.TextChannel):
+            await offer_channel_setup(interaction, "apply_review_channel_id", "проверка-заявок")
             return
         try:
             await interaction.channel.send(

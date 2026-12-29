@@ -71,7 +71,12 @@ class ChannelSetupView(discord.ui.View):
         if interaction.user.id != self.actor_id or not interaction.guild or interaction.guild.id != self.guild_id:
             await interaction.response.send_message("Эта настройка была открыта другим администратором.", ephemeral=True)
             return False
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.manage_channels:
+            await interaction.response.send_message("Настроить канал может администратор с правом управления каналами.", ephemeral=True)
+            return False
         return True
+
+
 
     async def complete(self, interaction: discord.Interaction, channel: discord.TextChannel | None) -> None:
         if not await self.interaction_check(interaction):
@@ -97,6 +102,35 @@ class ChannelSetupView(discord.ui.View):
         except Exception:
             log.exception("Unexpected error while configuring channel %s", self.setting_key)
             await interaction.edit_original_response(content="Не удалось завершить настройку. Проверьте логи бота.", view=None)
+
+
+async def offer_channel_setup(interaction: discord.Interaction, key: str, name: str, *, staff_only: bool = True) -> None:
+    """Offer channel setup after the command has deferred its response."""
+    guild = interaction.guild
+    member = interaction.user
+    if not guild or not isinstance(member, discord.Member):
+        return
+    if not member.guild_permissions.administrator:
+        await interaction.followup.send("Канал не настроен. Попросите администратора настроить его через /setup.", ephemeral=True)
+        return
+    staff_id = await interaction.client.db.get_setting(guild.id, "staff_role_id")
+    staff = guild.get_role(staff_id) if staff_id else None
+    if staff_only and not staff:
+        await interaction.followup.send("Сначала настройте роль старшего состава через /setup.", ephemeral=True)
+        return
+
+    async def completed(_component: discord.Interaction, channel: discord.TextChannel) -> str:
+        return f"Канал {channel.mention} настроен. Повторите команду."
+
+    await interaction.followup.send(
+        "Канал не настроен или удалён. Выбрать существующий или создать новый?",
+        ephemeral=True,
+        view=ChannelSetupView(
+            setting_key=key, channel_name=name, guild_id=guild.id, actor_id=member.id,
+            overwrites=visible_channel_overwrites(guild, bot_member=guild.me, staff_role=staff, staff_only=staff_only),
+            on_complete=completed,
+        ),
+    )
 
 
 def visible_channel_overwrites(

@@ -28,6 +28,7 @@ EXTENSIONS = (
     "cogs.sbor",
     "cogs.reminders",
     "cogs.activity",
+    "cogs.control",
     "cogs.family_records",
     "cogs.buyers",
     "cogs.diagnostics",
@@ -51,11 +52,27 @@ class ShelbyBot(commands.Bot):
         # Prefix commands are disabled; the buyers subscription reads guild messages.
         super().__init__(command_prefix=(), help_command=None, intents=intents)
         self.tree.on_error = self._on_app_command_error
+        self.tree.interaction_check = self._command_access_check
         self.db = Database(str(ROOT / "data" / "shelby.sqlite3"))
         self._web_runner: web.AppRunner | None = None
         self._error_handler = DiscordErrorHandler()
         self._log_task: asyncio.Task | None = None
         self._admin_setup_lock = asyncio.Lock()
+
+    async def _command_access_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return True
+        if interaction.user.guild_permissions.administrator or interaction.user.id == interaction.guild.owner_id:
+            return True
+        command = interaction.command
+        if not command:
+            return True
+        rows = await self.db.fetchall("SELECT role_id FROM command_access WHERE guild_id=? AND command=?",
+                                      (interaction.guild.id, command.qualified_name))
+        if rows and not any(r["role_id"] in {role.id for role in interaction.user.roles} for r in rows):
+            await interaction.response.send_message("Нет доступа к этой команде.", ephemeral=True)
+            return False
+        return True
 
     async def on_ready(self) -> None:
         async with self._admin_setup_lock:
