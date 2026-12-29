@@ -1,4 +1,28 @@
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS workoff_requests (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ description TEXT NOT NULL, proof_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+ CHECK(status IN ('pending','approved','rejected')), reviewer_id INTEGER, review_note TEXT,
+ created_at TEXT NOT NULL, reviewed_at TEXT, warning_id INTEGER NOT NULL, message_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_workoff_pending ON workoff_requests(guild_id,user_id) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS member_name_history (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ old_name TEXT NOT NULL, new_name TEXT NOT NULL, changed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS treasury_log (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ amount INTEGER NOT NULL CHECK(amount>0), type TEXT NOT NULL CHECK(type IN ('income','expense')),
+ reason TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS warehouse_log (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+ item_name TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0), action TEXT NOT NULL CHECK(action IN ('in','out')),
+ reason TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_treasury_guild ON treasury_log(guild_id,id);
+CREATE INDEX IF NOT EXISTS idx_warehouse_guild ON warehouse_log(guild_id,id);
+CREATE INDEX IF NOT EXISTS idx_names_user ON member_name_history(guild_id,user_id,id);
 
 CREATE TABLE IF NOT EXISTS voice_activity_minutes (
     guild_id INTEGER NOT NULL,

@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils import is_guild_owner, shelby_embed
+from backups import create_backup
 
 log = logging.getLogger("shelby.system")
 STARTED = time.monotonic()
@@ -53,13 +54,8 @@ def duration(seconds: float) -> str:
 
 
 def backup_database(path: Path) -> bytes:
-    # SQLite's backup API includes committed WAL data in a consistent snapshot.
     with tempfile.TemporaryDirectory() as directory:
-        target = Path(directory) / "shelby-backup.sqlite3"
-        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as source:
-            with sqlite3.connect(target) as destination:
-                source.backup(destination)
-        return target.read_bytes()
+        return create_backup(path, Path(directory)).read_bytes()
 
 
 class SystemCog(commands.Cog):

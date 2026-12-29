@@ -17,6 +17,7 @@ RANK_ROLE_IDS: dict[int, int] = {
 }
 
 CHANNEL_SETTINGS = {
+    "workoff_channel_id": "Канал отработок",
     "sbor_channel_id": "Канал семейных сборов",
     "reports_channel_id": "Канал отчётов",
     "apply_channel_id": "Канал заявок",

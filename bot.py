@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from cogs.apply import ApplyButton, DecisionButton
 from cogs.activity import OutcomeButton
+from cogs.family_records import WorkoffButton
 from cogs.moderation import KickWarningButton
 from cogs.reports import LegacyPaidButton, ReportActionButton, ReportPanelView
 from cogs.sbor import SborButton
@@ -26,6 +27,7 @@ EXTENSIONS = (
     "cogs.sbor",
     "cogs.reminders",
     "cogs.activity",
+    "cogs.family_records",
     "cogs.buyers",
     "cogs.diagnostics",
     "cogs.reports",
@@ -129,7 +131,7 @@ class ShelbyBot(commands.Bot):
         await self.db.execute("UPDATE applications SET review_claim_id=NULL WHERE status='pending'")
         self.add_dynamic_items(
             SborButton, ReportActionButton, LegacyPaidButton, ApplyButton,
-            DecisionButton, KickWarningButton, OutcomeButton,
+            DecisionButton, KickWarningButton, OutcomeButton, WorkoffButton,
         )
         self.add_view(ReportPanelView())
         try:
