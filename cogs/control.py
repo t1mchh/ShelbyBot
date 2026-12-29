@@ -9,6 +9,58 @@ from cogs.reminders import CLOCK_RE, parse_days, DAILY, format_days
 from config import SETTING_LABELS, ROLE_SETTINGS
 
 
+def schedule_embed(overrides=(), custom=()) -> discord.Embed:
+    """Render the family schedule for people, keeping keys for editing separately."""
+    embed = discord.Embed(title="🥃 Семейные дела", colour=discord.Colour(0xC6A052))
+    mapping = {r["event_key"]: r for r in overrides}
+    lines = []
+    for name, times in DAILY:
+        groups = {}
+        for clock in times:
+            row = mapping.get(f"{name}@{clock}", mapping.get(name))
+            if row:
+                if not row["enabled"]:
+                    continue
+                label, time = row["name"], row["clock"]
+                days = format_days(row["days"]) if row["days"] else ""
+            else:
+                label, time, days = name, clock, ""
+            groups.setdefault((label, days), []).append(time)
+        for (label, days), clocks in groups.items():
+            if label == "Война за ресурсы" and not any(k in mapping for k in (name, *(f"{name}@{t}" for t in times))):
+                lines.append("⚔️ **Война за ресурсы**\n"
+                             "• 00:00 / 02:00 / 05:00 / 07:00 / 09:00 — без рейтинга\n"
+                             "• 13:15 / 14:05 / 17:15 — рейтинговые по пн, ср, пт, вс\n"
+                             "• Победа в рейтинговой ВЗР — 30 очков")
+            else:
+                lines.append(f"• **{' / '.join(clocks)}** — {label}" + (f" · {days}" if days else ""))
+    for name, days in (("Ограбление банка", "пн, ср, сб"), ("Захват авианосца", "вт, чт, пт, вс")):
+        row = mapping.get(name)
+        if row:
+            if row["enabled"]:
+                lines.append(f"• **{row['clock']}** — {row['name']} · {format_days(row['days'])}")
+        else:
+            lines.append(f"• **21:55** — {name} ({days})")
+    builtin = {n for n, _ in DAILY} | {"Ограбление банка", "Захват авианосца"}
+    for key, row in mapping.items():
+        if key not in builtin and "@" not in key and row["enabled"]:
+            lines.append(f"• **{row['clock']}** — {row['name']}" +
+                         (f" · {format_days(row['days'])}" if row["days"] else ""))
+    for row in custom:
+        if row["enabled"]:
+            lines.append(f"• **{row['clock']}** — {row['name']}" +
+                         (f" · {format_days(row['days'])}" if row["days"] else ""))
+    embed.description = "\n".join(lines)[:3900]
+    embed.add_field(name="🏛️ Контроль штата", value="• **Вт / Чт / Сб** — с 17:00 до 21:30", inline=False)
+    embed.add_field(name="⚖️ Особый регламент", value=(
+        "> • **Семейный рейтинг** — пн, ср, пт, вс.\n"
+        "> • **Регистрация на банк** — с 21:25 до 21:55.\n"
+        "> • **Дисциплина** — за 15 минут до начала сбора быть в рации и готовить снаряжение."
+    ), inline=False)
+    embed.set_footer(text="Shelby Family • Nova RP")
+    return embed
+
+
 class PanelView(discord.ui.View):
     def __init__(self, bot, actor_id: int, guild_id: int):
         super().__init__(timeout=600)
@@ -115,18 +167,22 @@ class ControlPanel(PanelView):
     @discord.ui.button(label="Мероприятия", emoji="📅", style=discord.ButtonStyle.primary)
     async def events(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        rows = await self.bot.db.fetchall("SELECT event_key,name,clock FROM event_overrides WHERE guild_id=?", (self.guild_id,))
-        custom = await self.bot.db.fetchall("SELECT id,name,clock FROM custom_events WHERE guild_id=? ORDER BY id", (self.guild_id,))
-        lines = [f"{n}@{t}" for n, times in DAILY for t in times] + ["Ограбление банка", "Захват авианосца"]
-        lines += [f"{r['event_key']} → {r['name']} {r['clock']}" for r in rows]
-        lines += [f"#{r['id']} · {r['name']} {r['clock']} (/event_edit)" for r in custom]
+        rows = await self.bot.db.fetchall("SELECT * FROM event_overrides WHERE guild_id=?", (self.guild_id,))
+        custom = await self.bot.db.fetchall("SELECT * FROM custom_events WHERE guild_id=? ORDER BY id", (self.guild_id,))
         view = PanelView(self.bot, self.actor_id, self.guild_id)
         async def edit(component):
             await component.response.send_modal(EventModal(self.bot, self.guild_id))
         edit_button = discord.ui.Button(label="Добавить / изменить", style=discord.ButtonStyle.primary)
         edit_button.callback = edit
         view.add_item(edit_button)
-        await interaction.edit_original_response(content="Ключи мероприятий:\n" + "\n".join(lines)[:3800], view=view)
+        async def keys(component):
+            lines = [f"{n}@{t}" for n, times in DAILY for t in times] + ["Ограбление банка", "Захват авианосца"]
+            lines += [f"#{r['id']} · {r['name']}" for r in custom]
+            await component.response.send_message("\n".join(lines)[:3900], ephemeral=True)
+        key_button = discord.ui.Button(label="Ключи для редактирования")
+        key_button.callback = keys
+        view.add_item(key_button)
+        await interaction.edit_original_response(content=None, embed=schedule_embed(rows, custom), view=view)
 
     @discord.ui.button(label="Доступ к командам", emoji="🔐", style=discord.ButtonStyle.primary)
     async def access(self, interaction: discord.Interaction, button: discord.ui.Button):
