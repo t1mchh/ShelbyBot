@@ -1,6 +1,8 @@
 """Administrative event and command access configuration."""
 from __future__ import annotations
 
+import hashlib
+
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -92,6 +94,75 @@ class EventModal(discord.ui.Modal, title="Настройка мероприят�
                ON CONFLICT(guild_id,event_key) DO UPDATE SET name=excluded.name,clock=excluded.clock,
                days=excluded.days,enabled=1""", (self.guild_id, key, name, clock, days))
         await interaction.followup.send("Мероприятие сохранено.", ephemeral=True)
+
+
+def parse_import(text: str) -> list[tuple[str, str, str, str, str]]:
+    """Parse lines of Название | ЧЧ:ММ / ЧЧ:ММ | дни | заметка."""
+    events = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if not 2 <= len(parts) <= 4 or not 1 <= len(parts[0]) <= 100:
+            raise ValueError(f"Строка {number}: формат Название | время | дни | заметка.")
+        name, clocks = parts[:2]
+        days = parse_days(parts[2] if len(parts) > 2 else "ежедневно")
+        note = parts[3] if len(parts) > 3 else ""
+        times = [t.strip() for t in clocks.split("/")]
+        if days is None or len(note) > 500 or not all(CLOCK_RE.fullmatch(t) for t in times):
+            raise ValueError(f"Строка {number}: проверьте время, дни и заметку.")
+        for clock in times:
+            key = "import_" + hashlib.sha256(f"{name.casefold()}|{clock}|{days}".encode()).hexdigest()[:32]
+            events[key] = (key, name, clock, days, note)
+    if not events:
+        raise ValueError("Список пуст.")
+    return list(events.values())
+
+
+class ImportPreview(PanelView):
+    def __init__(self, bot, actor_id, guild_id, events):
+        super().__init__(bot, actor_id, guild_id)
+        self.events = events
+
+    @discord.ui.button(label="Сохранить расписание", style=discord.ButtonStyle.success)
+    async def save(self, interaction, button):
+        await interaction.response.defer()
+        await self.bot.db.execute_many(
+            """INSERT INTO event_overrides(guild_id,event_key,name,clock,days,note,enabled)
+               VALUES(?,?,?,?,?,?,1) ON CONFLICT(guild_id,event_key) DO UPDATE SET
+               name=excluded.name,clock=excluded.clock,days=excluded.days,note=excluded.note,enabled=1""",
+            [(self.guild_id, *event) for event in self.events],
+        )
+        await interaction.edit_original_response(content=f"Сохранено событий: {len(self.events)}.", embed=None, view=None)
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        await interaction.response.edit_message(content="Импорт отменён.", embed=None, view=None)
+
+
+class ImportModal(discord.ui.Modal, title="Импорт расписания"):
+    text = discord.ui.TextInput(label="Название | время | дни | заметка",
+        style=discord.TextStyle.paragraph, max_length=4000,
+        placeholder="Война за ресурсы | 00:00 / 02:00 | ежедневно\nОграбление банка | 21:55 | пн,ср,сб")
+
+    def __init__(self, bot, guild_id):
+        super().__init__()
+        self.bot, self.guild_id = bot, guild_id
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True)
+        if (interaction.guild_id != self.guild_id or not isinstance(interaction.user, discord.Member)
+                or not interaction.user.guild_permissions.administrator):
+            await interaction.followup.send("Недостаточно прав.", ephemeral=True)
+            return
+        try:
+            events = parse_import(str(self.text))
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        preview = "\n".join(f"{name} · {clock} · {format_days(days)}" for _, name, clock, days, _ in events)
+        await interaction.followup.send(f"К сохранению: {len(events)}\n{preview[:3700]}", ephemeral=True,
+            view=ImportPreview(self.bot, interaction.user.id, self.guild_id, events))
 
 
 class AccessSelect(discord.ui.Select):
@@ -214,6 +285,11 @@ class ControlPanel(PanelView):
         edit_button = discord.ui.Button(label="Добавить / изменить", style=discord.ButtonStyle.primary)
         edit_button.callback = edit
         view.add_item(edit_button)
+        async def import_schedule(component):
+            await component.response.send_modal(ImportModal(self.bot, self.guild_id))
+        import_button = discord.ui.Button(label="Импорт расписания", emoji="📥", style=discord.ButtonStyle.primary)
+        import_button.callback = import_schedule
+        view.add_item(import_button)
         async def keys(component):
             lines = [r["event_key"] for r in rows if r["enabled"]]
             lines += [f"#{r['id']} · {r['name']}" for r in custom]
