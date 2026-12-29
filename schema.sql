@@ -1,5 +1,25 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS reminder_cards (
+    guild_id INTEGER NOT NULL,
+    occurrence TEXT NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER,
+    starts_at TEXT NOT NULL,
+    event_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'upcoming' CHECK(status IN ('upcoming','started','won','lost')),
+    resolved_by INTEGER,
+    resolved_at TEXT,
+    PRIMARY KEY(guild_id, occurrence)
+);
+CREATE INDEX IF NOT EXISTS idx_reminder_cards_pending ON reminder_cards(guild_id,status,starts_at);
+CREATE TABLE IF NOT EXISTS weekly_summaries (
+    guild_id INTEGER NOT NULL,
+    week_start TEXT NOT NULL,
+    message_id INTEGER,
+    PRIMARY KEY(guild_id,week_start)
+);
+
 CREATE TABLE IF NOT EXISTS scheduled_reminders (
     guild_id INTEGER NOT NULL,
     occurrence TEXT NOT NULL,

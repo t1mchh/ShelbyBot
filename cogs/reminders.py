@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.activity import outcome_view
 from utils import COLOR_GOLD, shelby_embed
 
 log = logging.getLogger("shelby.reminders")
@@ -412,39 +413,62 @@ class RemindersCog(commands.Cog):
         title_tpl: str,
         body_tpl: str,
     ) -> None:
+        db = self.bot.db  # type: ignore[attr-defined]
         for day_offset in range(3):
             day = now + timedelta(days=day_offset)
             all_events = events_for(day) + await self._custom_events_for(guild.id, day)
             for name, clock, note in all_events:
                 hour, minute = map(int, clock.split(":"))
                 start = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                offsets = range(lead, 0, -repeat) if repeat > 0 else (lead,)
-                due_offsets = [offset for offset in offsets if start - timedelta(minutes=offset) <= now < start]
-                if not due_offsets:
+                if not start - timedelta(minutes=lead) <= now < start + timedelta(hours=2):
                     continue
-                offset = min(due_offsets)
-                occurrence = f"{start.date()}|{clock}|{name}|{offset}"
-                db = self.bot.db  # type: ignore[attr-defined]
-                async with db.connection.execute(
-                    "INSERT OR IGNORE INTO scheduled_reminders(guild_id,occurrence) VALUES(?,?)",
-                    (guild.id, occurrence),
-                ) as cursor:
-                    claimed = cursor.rowcount == 1
-                await db.connection.commit()
-                if not claimed:
+                occurrence = f"{start.date()}|{clock}|{name}"
+                row = await db.fetchone(
+                    "SELECT * FROM reminder_cards WHERE guild_id=? AND occurrence=?", (guild.id, occurrence)
+                )
+                if row and row["status"] in ("won", "lost"):
                     continue
-                minutes = max(1, int((start - now).total_seconds() // 60 + 0.999))
+                started = now >= start
+                if row and row["status"] == "started":
+                    continue
+                minutes = max(0, int((start - now).total_seconds() // 60 + 0.999))
                 extra = note or event_note(name, clock, day)
                 title = format_reminder_text(title_tpl, DEFAULT_REMINDER_TITLE, event=name, time=clock, minutes=minutes)
                 body = format_reminder_text(body_tpl, DEFAULT_REMINDER_BODY, event=name, time=clock, minutes=minutes)
                 if extra:
                     body += f"\n\n{extra}"
                 embed = shelby_embed(title, body, color=COLOR_GOLD)
-                await channel.send(
-                    content=role.mention if role else None,
-                    embed=embed,
-                    allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False),
-                )
+                if started:
+                    embed.add_field(name="Статус", value="🟢 Мероприятие началось. Отметьте результат.")
+                try:
+                    if row and row["message_id"]:
+                        old_channel = guild.get_channel(row["channel_id"])
+                        if isinstance(old_channel, discord.TextChannel):
+                            try:
+                                await old_channel.get_partial_message(row["message_id"]).edit(
+                                    embed=embed, view=outcome_view(row["message_id"]) if started else None,
+                                    allowed_mentions=discord.AllowedMentions.none(),
+                                )
+                                await db.execute("UPDATE reminder_cards SET status=? WHERE guild_id=? AND occurrence=?",
+                                                 ("started" if started else "upcoming", guild.id, occurrence))
+                                continue
+                            except discord.NotFound:
+                                pass
+                    message = await channel.send(
+                        content=role.mention if role else None, embed=embed,
+                        allowed_mentions=discord.AllowedMentions(roles=[role] if role else [], everyone=False),
+                    )
+                    await db.execute(
+                        """INSERT INTO reminder_cards(guild_id,occurrence,channel_id,message_id,starts_at,event_name,status)
+                           VALUES(?,?,?,?,?,?,?) ON CONFLICT(guild_id,occurrence) DO UPDATE SET
+                           channel_id=excluded.channel_id,message_id=excluded.message_id,status=excluded.status""",
+                        (guild.id, occurrence, channel.id, message.id, start.isoformat(), name,
+                         "started" if started else "upcoming"),
+                    )
+                    if started:
+                        await message.edit(view=outcome_view(message.id))
+                except discord.HTTPException:
+                    log.exception("Could not update reminder %s in guild %s", occurrence, guild.id)
 
     @reminders.before_loop
     async def before_reminders(self) -> None:
