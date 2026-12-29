@@ -6,11 +6,154 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.reminders import CLOCK_RE, parse_days, DAILY, format_days
+from config import SETTING_LABELS, ROLE_SETTINGS
+
+
+class PanelView(discord.ui.View):
+    def __init__(self, bot, actor_id: int, guild_id: int):
+        super().__init__(timeout=600)
+        self.bot, self.actor_id, self.guild_id = bot, actor_id, guild_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if (interaction.guild_id != self.guild_id or interaction.user.id != self.actor_id
+                or not isinstance(interaction.user, discord.Member)
+                or not interaction.user.guild_permissions.administrator):
+            await interaction.response.send_message("Панель доступна вызвавшему её администратору.", ephemeral=True)
+            return False
+        return True
+
+
+class SettingSelect(discord.ui.Select):
+    def __init__(self, keys):
+        self.keys = keys
+        super().__init__(placeholder="Выберите настройку", options=[
+            discord.SelectOption(label=SETTING_LABELS.get(key, key)[:100], value=key) for key in keys
+        ])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        key = self.values[0]
+        view = PanelView(self.view.bot, interaction.user.id, interaction.guild_id)
+        selector = discord.ui.RoleSelect(placeholder="Выберите роль") if key in ROLE_SETTINGS else discord.ui.ChannelSelect(
+            channel_types=[discord.ChannelType.voice] if key == "voice_trigger_channel_id" else
+            [discord.ChannelType.category] if key == "temp_voice_category_id" else [discord.ChannelType.text],
+            placeholder="Выберите канал")
+
+        async def save(component):
+            await component.response.defer()
+            await self.view.bot.db.set_setting(component.guild_id, key, selector.values[0].id)
+            await component.edit_original_response(content="Настройка сохранена.", view=None)
+
+        selector.callback = save
+        view.add_item(selector)
+        await interaction.edit_original_response(content=f"Настройка: {SETTING_LABELS.get(key, key)}", view=view)
+
+
+class EventModal(discord.ui.Modal, title="Настройка мероприятия"):
+    key = discord.ui.TextInput(label="Ключ из списка или новый уникальный ключ", max_length=100)
+    name = discord.ui.TextInput(label="Название", max_length=100)
+    clock = discord.ui.TextInput(label="Время МСК (ЧЧ:ММ)", max_length=5)
+    days = discord.ui.TextInput(label="Дни (пн,ср,пт или ежедневно)", default="ежедневно", max_length=50)
+
+    def __init__(self, bot, guild_id):
+        super().__init__()
+        self.bot, self.guild_id = bot, guild_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            await interaction.followup.send("Недостаточно прав.", ephemeral=True)
+            return
+        key, name, clock = str(self.key).strip(), str(self.name).strip(), str(self.clock).strip()
+        days = parse_days(str(self.days))
+        if not key or not name or not CLOCK_RE.fullmatch(clock) or days is None:
+            await interaction.followup.send("Проверьте ключ, название, время и дни.", ephemeral=True)
+            return
+        await self.bot.db.execute(
+            """INSERT INTO event_overrides(guild_id,event_key,name,clock,days) VALUES(?,?,?,?,?)
+               ON CONFLICT(guild_id,event_key) DO UPDATE SET name=excluded.name,clock=excluded.clock,
+               days=excluded.days,enabled=1""", (self.guild_id, key, name, clock, days))
+        await interaction.followup.send("Мероприятие сохранено.", ephemeral=True)
+
+
+class AccessSelect(discord.ui.Select):
+    def __init__(self, names):
+        super().__init__(placeholder="Выберите команду", options=[
+            discord.SelectOption(label="/" + name[:99], value=name) for name in names
+        ])
+
+    async def callback(self, interaction):
+        await interaction.response.defer()
+        command = self.values[0]
+        bot = self.view.bot
+        view = PanelView(bot, interaction.user.id, interaction.guild_id)
+        roles = discord.ui.RoleSelect(placeholder="Роли с доступом", min_values=0, max_values=25)
+
+        async def save(component):
+            await component.response.defer()
+            db = bot.db
+            await db.execute("DELETE FROM command_access WHERE guild_id=? AND command=?", (component.guild_id, command))
+            for role in roles.values:
+                await db.execute("INSERT OR IGNORE INTO command_access VALUES(?,?,?)",
+                                 (component.guild_id, command, role.id))
+            await component.edit_original_response(content="Ограничения сохранены. Пустой список снимает дополнительное ограничение.", view=None)
+
+        roles.callback = save
+        view.add_item(roles)
+        await interaction.edit_original_response(content=f"Доступ к /{command}. Исходные права команды сохраняются.", view=view)
+
+
+class ControlPanel(PanelView):
+    @discord.ui.button(label="Каналы и роли", emoji="⚙️", style=discord.ButtonStyle.primary)
+    async def settings(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = PanelView(self.bot, self.actor_id, self.guild_id)
+        keys = list(SETTING_LABELS)
+        for i in range(0, len(keys), 25):
+            view.add_item(SettingSelect(keys[i:i + 25]))
+        await interaction.response.edit_message(content="Выберите настройку, затем канал или роль.", view=view)
+
+    @discord.ui.button(label="Мероприятия", emoji="📅", style=discord.ButtonStyle.primary)
+    async def events(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        rows = await self.bot.db.fetchall("SELECT event_key,name,clock FROM event_overrides WHERE guild_id=?", (self.guild_id,))
+        custom = await self.bot.db.fetchall("SELECT id,name,clock FROM custom_events WHERE guild_id=? ORDER BY id", (self.guild_id,))
+        lines = [f"{n}@{t}" for n, times in DAILY for t in times] + ["Ограбление банка", "Захват авианосца"]
+        lines += [f"{r['event_key']} → {r['name']} {r['clock']}" for r in rows]
+        lines += [f"#{r['id']} · {r['name']} {r['clock']} (/event_edit)" for r in custom]
+        view = PanelView(self.bot, self.actor_id, self.guild_id)
+        async def edit(component):
+            await component.response.send_modal(EventModal(self.bot, self.guild_id))
+        edit_button = discord.ui.Button(label="Добавить / изменить", style=discord.ButtonStyle.primary)
+        edit_button.callback = edit
+        view.add_item(edit_button)
+        await interaction.edit_original_response(content="Ключи мероприятий:\n" + "\n".join(lines)[:3800], view=view)
+
+    @discord.ui.button(label="Доступ к командам", emoji="🔐", style=discord.ButtonStyle.primary)
+    async def access(self, interaction: discord.Interaction, button: discord.ui.Button):
+        names = [c.name for c in self.bot.tree.get_commands() if c.name not in
+                 {"panel", "command_access", "command_access_view"}]
+        view = PanelView(self.bot, self.actor_id, self.guild_id)
+        for i in range(0, len(names), 25):
+            view.add_item(AccessSelect(names[i:i + 25]))
+        await interaction.response.edit_message(content="Выберите команду для настройки ролей.", view=view)
 
 
 class ControlCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    @app_commands.command(name="panel", description="Открыть панель управления Shelby")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def panel(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        embed = discord.Embed(title="⚙️ Shelby Family • Панель управления",
+                              description="Настройте каналы, роли, мероприятия и доступ к командам.",
+                              colour=discord.Colour(0xC6A052))
+        embed.set_footer(text="Shelby Family • Nova RP")
+        await interaction.followup.send(embed=embed, view=ControlPanel(self.bot, interaction.user.id, interaction.guild.id),
+                                        ephemeral=True)
 
     @app_commands.command(name="event_edit", description="Изменить добавленное мероприятие по ID")
     @app_commands.guild_only()
