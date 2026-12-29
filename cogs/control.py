@@ -130,13 +130,13 @@ class EventModal(discord.ui.Modal, title="Настройка мероприят�
 
 class AccessSelect(discord.ui.Select):
     def __init__(self, names):
-        super().__init__(placeholder="Выберите команду", options=[
+        super().__init__(placeholder="Выберите одну или несколько команд", min_values=1, max_values=len(names), options=[
             discord.SelectOption(label="/" + name[:99], value=name) for name in names
         ])
 
     async def callback(self, interaction):
         await interaction.response.defer()
-        command = self.values[0]
+        selected = tuple(self.values)
         bot = self.view.bot
         view = PanelView(bot, interaction.user.id, interaction.guild_id)
         roles = discord.ui.RoleSelect(placeholder="Роли с доступом", min_values=0, max_values=25)
@@ -144,15 +144,19 @@ class AccessSelect(discord.ui.Select):
         async def save(component):
             await component.response.defer()
             db = bot.db
-            await db.execute("DELETE FROM command_access WHERE guild_id=? AND command=?", (component.guild_id, command))
-            for role in roles.values:
-                await db.execute("INSERT OR IGNORE INTO command_access VALUES(?,?,?)",
-                                 (component.guild_id, command, role.id))
+            for command in selected:
+                await db.execute("DELETE FROM command_access WHERE guild_id=? AND command=?", (component.guild_id, command))
+                for role in roles.values:
+                    await db.execute("INSERT OR IGNORE INTO command_access VALUES(?,?,?)",
+                                     (component.guild_id, command, role.id))
             await component.edit_original_response(content="Ограничения сохранены. Пустой список снимает дополнительное ограничение.", view=None)
 
         roles.callback = save
         view.add_item(roles)
-        await interaction.edit_original_response(content=f"Доступ к /{command}. Исходные права команды сохраняются.", view=view)
+        await interaction.edit_original_response(
+            content="Команды: " + ", ".join(f"/{name}" for name in selected) +
+            ". Выберите роли. Их список заменит текущий для каждой выбранной команды. Исходные права сохраняются.",
+            view=view)
 
 
 class ControlPanel(PanelView):
@@ -191,7 +195,7 @@ class ControlPanel(PanelView):
         view = PanelView(self.bot, self.actor_id, self.guild_id)
         for i in range(0, len(names), 25):
             view.add_item(AccessSelect(names[i:i + 25]))
-        await interaction.response.edit_message(content="Выберите команду для настройки ролей.", view=view)
+        await interaction.response.edit_message(content="Выберите одну или несколько команд в одном списке, затем роли.", view=view)
 
 
 class ControlCog(commands.Cog):
